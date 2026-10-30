@@ -25,6 +25,9 @@
           # One of the holochain crate's build dependencies needs perl on PATH.
           # Only required if you build Sweettest suites; harmless otherwise.
           perl
+          # scripts/check-advisories.sh, scripts/mutation-check.sh
+          cargo-audit
+          python3
         ]);
 
         shellHook = ''

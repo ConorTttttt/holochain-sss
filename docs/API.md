@@ -83,10 +83,11 @@ trailing bytes.
 
 ```rust
 use sss_holochain::SssNode;
-use sss_holochain::sss_native::{generate_key, keys::{DevKeyFile, MasterKeySource}, store::SecureStore};
+use sss_holochain::sss_native::{generate_key, keys::{MasterKey, MasterKeySource}, store::SecureStore};
 
 // Any ZomeCaller. See below for connecting to a conductor.
-let store = SecureStore::open(&path, DevKeyFile::new(&key_path).load()?)?;
+// `key_source` is your MasterKeySource, over a real key service.
+let store = SecureStore::open(&path, key_source.load()?)?;
 let mut node = SssNode::open(caller, store).await?;
 node.ensure_key_registered().await?;
 ```
@@ -206,8 +207,9 @@ let event = engine.handle_inbound(Inbound { sender, packet, sender_binding }, no
 record that `sender` signed. `Engine` has no other way to tell who it talks to.
 
 Other modules: `channel::ChannelKey` (seal and open), `store::SecureStore`
-(transactional encrypted storage), `keys::{MasterKey, MasterKeySource, DevKeyFile}`,
-and `vault::{encrypt, decrypt}`.
+(transactional encrypted storage), `keys::{MasterKey, MasterKeySource}`, and
+`vault::{encrypt, decrypt}`. `keys::DevKeyFile` exists only with the
+`insecure-dev-keyfile` feature; see `SECURITY.md`.
 
 ## Coordinator zome `sss`
 

@@ -65,26 +65,48 @@ tests                  Conductor harness and multi-agent tests.
 docs                   Architecture, security, API, integration, roadmap.
 ```
 
+## v0.1.0 at a glance
+
+| | |
+|---|---|
+| Status | Experimental developer release. Unaudited. |
+| Supported | Holochain 0.7.1 (`hdk` 0.7.1, `hdi` 0.8.1, `holochain_client` 0.9.1), through the Holonix `main-0.7` pin in `flake.lock`, on Linux x86-64 |
+| Formats | Share format 1, plan format 1, packet format 1, protocol 1. These version the bytes, not the package, and may still change before 1.0 |
+| Experimental | Every API. Expect breaking changes, including to the DNA and its hash |
+
+**Do not use it** to protect real keys, funds, credentials or personal data, as a
+production backup, or anywhere a failed recovery would hurt. Do not use it with
+`DevKeyFile` for anything but development. See [docs/SECURITY.md](docs/SECURITY.md) for
+what is unfinished, and [CHANGELOG.md](CHANGELOG.md) for what this release contains.
+
 ## Building
 
-Requires Rust with the `wasm32-unknown-unknown` target, and the Holochain `hc` CLI
-0.7. `flake.nix` pins a Holonix shell for this. The conductor suite was run with
-Rust 1.99 outside Nix. Inside the flake's shell (Rust 1.95), the native tests and
-the WASM build were run, but the conductor suite was not.
+Enter the pinned toolchain, then build and test. This needs Nix with flakes enabled.
+The `holochain-ci` Cachix substituter saves a long Holonix build.
 
 ```sh
-cargo test                   # Native tests. No conductor needed.
-scripts/build-happ.sh        # Zomes to WASM, then pack the DNA and hApp.
-scripts/test-conductors.sh   # Real multi-agent tests.
-scripts/mutation-check.sh    # Confirms tests detect disabled security checks.
+git clone https://github.com/ConorTttttt/holochain-sss
+cd holochain-sss
+nix develop
+
+cargo test --locked                 # Native tests. No conductor needed.
+scripts/build-happ.sh               # Zomes to WASM, then pack the DNA and hApp.
+scripts/test-conductors-isolated.sh # Real multi-agent tests. About 12 GB of disk.
+scripts/demo.sh --check             # Both demonstration cases.
+scripts/test-all.sh                 # All of the above, plus lints.
+scripts/mutation-check.sh           # Confirms tests detect disabled security checks.
 ```
 
-Paths containing an apostrophe need care. The conductor build compiles a vendored
-OpenSSL that fails on such a path, so the scripts use
-`~/.cache/holochain-sss/target`, about 12 GB. If you run `cargo` directly on those
-crates, set `CARGO_TARGET_DIR` accordingly. `nix develop` also fails if started from
-such a directory, so start it elsewhere and `cd` inside the shell. Nix sees only
-files tracked by git, so `flake.nix` must be added to the index first.
+`scripts/build-happ.sh` prints the DNA hash. Source paths are remapped, so the hash
+does not depend on the build directory or home directory.
+
+**A checkout path containing an apostrophe** breaks two tools. OpenSSL's `Configure`,
+vendored by Holochain's SQLCipher build, cannot handle one in its build path, and
+`nix develop` cannot start from one. Neither can be fixed here. The scripts handle
+it: they move the conductor target directory to `~/.cache/holochain-sss/target`
+(`SSS_NATIVE_TARGET` overrides this). Use `scripts/nix-shell.sh` instead of `nix
+develop`, and the scripts instead of bare `cargo` for anything touching the conductor
+crates. A path with no apostrophe needs none of this.
 
 ## Running the demo
 
@@ -92,14 +114,12 @@ Six conductors start in one process, each agent with its own encrypted store. Re
 `call_remote` traffic passes between them, and guardians are really shut down.
 
 ```sh
-scripts/build-happ.sh
-source scripts/env.sh
-CARGO_TARGET_DIR="$SSS_NATIVE_TARGET" cargo run -p social-recovery -- \
-  --guardians 5 --threshold 3 --offline 2
+scripts/demo.sh --guardians 5 --threshold 3 --offline 2   # Recovers, exit 0.
+scripts/demo.sh --guardians 5 --threshold 3 --offline 3   # Refused, exit 1.
 ```
 
-Approvals are automatic because the demo has no humans. With `--offline 3` the same
-command shows recovery refusing to complete.
+Approvals are automatic because the demo has no humans. With three offline, the demo
+still attempts recovery, and the refusal comes from the engine.
 
 ## Using it
 
@@ -123,7 +143,10 @@ let request_id = node.request_recovery(plan.plan_id, ttl_ms).await?;
 let key = node.complete_recovery(&request_id)?;
 ```
 
-Add the DNA to your hApp and run `SssNode` in a native process alongside it. See
+Add the DNA to your hApp and run `SssNode` in a native process alongside it. `store`
+needs a master key from your own `MasterKeySource`: none ships with this release. For
+development only, the `insecure-dev-keyfile` feature provides a file-backed one, which
+is off by default and refused in release builds. See
 [docs/INTEGRATION.md](docs/INTEGRATION.md) and [docs/API.md](docs/API.md).
 
 ## Documentation
@@ -132,7 +155,9 @@ Add the DNA to your hApp and run `SssNode` in a native process alongside it. See
 - [Security](docs/SECURITY.md): threat model, assumptions, limitations, blockers
 - [Library selection](docs/CRYPTO_LIBRARY_SELECTION.md): why `vsss-rs`, with evidence
 - [API](docs/API.md) and [Integration](docs/INTEGRATION.md)
-- [Roadmap](docs/ROADMAP.md): open issues, VSS, guardian lifecycle
+- [Roadmap](docs/ROADMAP.md): open issues, VSS, guardian lifecycle, verification record
+- [Advisories](docs/ADVISORIES.md): every `cargo audit` finding, reviewed
+- [Release checklist](docs/RELEASE_CHECKLIST.md): gates and tagging steps
 
 ## License
 

@@ -12,14 +12,16 @@ only with evidence from a test run; see "Verification record".
 | 2. Secure Holochain integration | Done | Zomes, adapter, conductor tests |
 | 3. End-to-end demonstration | Done | `recovery_e2e`, `examples/social-recovery` |
 | 4. Hardening and documentation | Done for this prototype | Security tests, these documents |
+| 5. v0.1.0 release preparation | See `RELEASE_CHECKLIST.md` | CI, clean-checkout verification, key gating, advisory review |
 | Production readiness | **Not started** | See `SECURITY.md`, "Production blockers" |
 
 ## Open issues
 
 Most important first.
 
-1. **Master-key provisioning.** Only `DevKeyFile` exists. Needs OS keychain, HSM or
-   Lair implementations of `MasterKeySource`.
+1. **Master-key provisioning.** Only `DevKeyFile` exists, behind the
+   `insecure-dev-keyfile` feature. Needs OS keychain, HSM or Lair implementations of
+   `MasterKeySource`.
 2. **Independent review**, of this project and of `vsss-rs`.
 3. **No forward secrecy on enrolment.** Sealed shares remain on guardians' chains
    for good, readable by anyone who later obtains that guardian's channel key.
@@ -114,27 +116,36 @@ disagree on the epoch, and fewer than `threshold` may hold a usable one.
 
 ## Verification record
 
-Last full run: 2026-10-30, Linux x86-64, from one final source state. No Rust source
-or manifest changed after it. `hdk` 0.7.1, `hdi` 0.8.1, Holochain crates 0.7.1.
+Run on 2026-10-30, Linux x86-64, 12 cores, against source tree `33054191` from a fresh
+clone with an empty `CARGO_HOME`, in the flake's shell unless stated: Rust 1.95.0, `hc`
+and `holochain` 0.7.1, `hdk` 0.7.1, `hdi` 0.8.1. Only documentation changed afterwards.
 
-| Check | Command | Toolchain | Result |
-|---|---|---|---|
-| Native tests | `cargo test` | Rust 1.99 | 115 passed, 0 failed |
-| Native tests | Same, in the flake's shell | Rust 1.95 | 115 passed, 0 failed |
-| Zome build | `scripts/build-happ.sh` | Rust 1.99, `hc` 0.7.0 | Built and packed |
-| Zome build | WASM build, in the flake's shell | Rust 1.95 | Built, not packed |
-| Conductor tests | `scripts/test-conductors-isolated.sh` | Rust 1.99 | 16 passed, 0 failed |
-| Demo, 5 guardians, 2 offline | `social-recovery --offline 2` | Rust 1.99 | Key recovered, vault decrypted, exit 0 |
-| Demo, 5 guardians, 3 offline | `social-recovery --offline 3` | Rust 1.99 | Refused as designed, exit 1 |
-| Mutation check | `scripts/mutation-check.sh` | Rust 1.99 | 45 of 45 killed, native layer only |
-| Format and lints | `cargo fmt --check`, `clippy -D warnings` | Rust 1.99 | Clean, all crates and WASM targets |
-| Advisories | `cargo audit` | | 12, all in the Holochain conductor graph. See `SECURITY.md` |
+| Check | Command | Result |
+|---|---|---|
+| Format | `cargo fmt --all --check` | Clean |
+| Lints | `cargo clippy --locked --workspace --all-targets -- -D warnings`, also with the feature and for WASM | Clean |
+| Native tests | `cargo test --locked` | 115 passed, 0 failed |
+| Native tests, key file | `cargo test --locked -p sss-native --features insecure-dev-keyfile` | 78 passed, 0 failed |
+| Key boundary | `scripts/check-key-boundary.sh` | All three proofs passed |
+| Repository integrity | `scripts/check-repo.sh` | Passed. Each check also seen to fail when broken |
+| Zome build | `scripts/build-happ.sh` | Built and packed. DNA hash `uhC0kAWHk_BfAzip2d2d1QLaP0TKhlsabjZjCue99rb3ebiG3DJgW` |
+| Bundle reproducibility | Same build from two paths and two `CARGO_HOME`s | Byte-identical WASM, DNA and hApp |
+| Conductor suite, 2 and 4 jobs | `scripts/test-conductors-isolated.sh`, 11 passes | 175 of 176 test processes clean. See below |
+| Conductor suite, apostrophe path | Same, Rust 1.99, `hc` 0.7.0, outside Nix | 16 passed, 0 failed |
+| Demo, 5 guardians, 2 offline | `scripts/demo.sh --check` | Vault decrypted, exit 0. Also from the apostrophe path |
+| Demo, 5 guardians, 3 offline | `scripts/demo.sh --check` | `Recovery refused: 2 valid shares supplied, 3 required`, exit 1. Also from the apostrophe path |
+| Mutation check | `scripts/mutation-check.sh` | Baseline passes, 50 of 50 killed, native layer only |
+| Advisories | `scripts/check-advisories.sh` | 30 findings, 0 unreviewed. See `ADVISORIES.md` |
+
+**One crash remains unexplained.** In one of 192 test processes on this tree, in a
+pass with four jobs, `no_plaintext_share_or_key_reaches_any_conductor_database` passed
+and the process then aborted with glibc's `corrupted size vs. prev_size in fastbins`.
+That is heap corruption. It did not recur in eight further passes, and no core dump was
+captured, so the cause is unknown. All crates in this project forbid `unsafe` or use
+none, which points at native code in the Holochain stack, but this has not been shown.
 
 Native tests are simulations and unit tests. Only the conductor tests and demos ran
 real conductors, each agent on its own, within one process on one machine. No test
 has run across separate machines, on a public network, or for an extended period.
-The conductor suite passed once from the final source: its stability under
-repetition or load has not been measured.
 
-The conductor suite has not been run inside the flake's shell, and the `sss.dna` under
-test was packed by `hc` 0.7.0, while the flake provides 0.7.1.
+**CI:** both workflows passed `actionlint`, but neither has run on GitHub.

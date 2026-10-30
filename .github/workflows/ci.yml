@@ -1,0 +1,69 @@
+# Fast checks, on every push and pull request. Everything runs in the flake's
+# pinned shell, so CI and developers use one toolchain. The conductor suite is
+# not here: see conductors.yml.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # New advisories appear without any change to this repository.
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Explicit, because only this form sets pipefail.
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast:
+    name: Format, lint, native tests, WASM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: holochain-ci
+      - name: Repository integrity and dependency locking
+        run: nix develop --command scripts/check-repo.sh
+      - name: Formatting
+        run: nix develop --command cargo fmt --all --check
+      - name: Clippy, native crates
+        run: nix develop --command cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy, development key file
+        run: nix develop --command cargo clippy --locked -p sss-native --all-targets --features insecure-dev-keyfile -- -D warnings
+      - name: Clippy, zomes for WASM
+        env:
+          RUSTFLAGS: --cfg getrandom_backend="custom"
+        run: nix develop --command cargo clippy --locked --target wasm32-unknown-unknown -p sss_integrity -p sss -- -D warnings
+      - name: Native tests
+        run: nix develop --command cargo test --locked
+      - name: Native tests, development key file
+        run: nix develop --command cargo test --locked -p sss-native --features insecure-dev-keyfile
+      - name: Development key boundary
+        run: nix develop --command scripts/check-key-boundary.sh
+      - name: Build zomes, pack DNA and hApp
+        run: nix develop --command scripts/build-happ.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
+  advisories:
+    name: Dependency advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: holochain-ci
+      - name: Fail on any advisory not reviewed in docs/ADVISORIES.md
+        run: nix develop --command scripts/check-advisories.sh

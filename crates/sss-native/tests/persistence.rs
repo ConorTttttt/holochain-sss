@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection};
 use sss_core::{generate_plan_id, split_secret, PlanParams, SecretShare, SplitOutput};
-use sss_native::keys::{DevKeyFile, MasterKey, MasterKeySource};
+use sss_native::keys::MasterKey;
 use sss_native::protocol::{AgentId, MessageContext, MessageKind, ID_LEN, PROTOCOL_VERSION};
 use sss_native::store::{MessageSlot, PutShare, SecureStore};
 use sss_native::Error;
@@ -395,39 +395,19 @@ fn process_abort_mid_transaction_leaves_a_consistent_store() {
 }
 
 #[test]
-fn dev_key_file_persists_and_refuses_loose_permissions() {
+fn a_store_never_writes_its_master_key_to_disk() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("dev.masterkey");
-    let source = DevKeyFile::new(&path);
-    let first = source.load().unwrap();
-    let second = source.load().unwrap();
-
+    let master = [0x5a; 32];
     let store_path = directory.path().join("store.sqlite");
-    drop(SecureStore::open(&store_path, first).unwrap());
-    SecureStore::open(&store_path, second).unwrap();
+    let mut store = open(&store_path, master);
+    put(&mut store, &split_epoch(generate_plan_id(), 1).shares[0]).unwrap();
+    drop(store);
 
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-    assert_eq!(mode & 0o077, 0);
-
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(matches!(source.load(), Err(Error::MasterKey(_))));
-}
-
-#[test]
-fn dev_key_file_refuses_wrong_lengths_and_symlinks() {
-    let directory = tempfile::tempdir().unwrap();
-    let short = directory.path().join("short.masterkey");
-    std::fs::write(&short, [1u8; 31]).unwrap();
-    std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(matches!(
-        DevKeyFile::new(&short).load(),
-        Err(Error::MasterKey(_))
-    ));
-
-    let link = directory.path().join("link.masterkey");
-    std::os::unix::fs::symlink(&short, &link).unwrap();
-    assert!(matches!(
-        DevKeyFile::new(&link).load(),
-        Err(Error::MasterKey(_))
-    ));
+    let mut files = 0;
+    for entry in std::fs::read_dir(directory.path()).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        assert!(!bytes.windows(master.len()).any(|window| window == master));
+        files += 1;
+    }
+    assert!(files > 0, "the scan must have read the store");
 }

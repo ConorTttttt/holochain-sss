@@ -9,6 +9,8 @@ publish.workspace = true
 [features]
 # Talk to a conductor's app interface over its WebSocket.
 websocket = ["dep:holochain_client"]
+# Development only. See `sss-native`.
+insecure-dev-keyfile = ["sss-native/insecure-dev-keyfile"]
 
 [dependencies]
 sss-native = { path = "../../crates/sss-native" }

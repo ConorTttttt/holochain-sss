@@ -5,6 +5,7 @@ from pathlib import Path
 
 CORE = "crates/sss-core/src"
 NATIVE = "crates/sss-native/src"
+DEV_KEY = "insecure-dev-keyfile"
 
 MUTATIONS = [
     ("threshold not enforced", f"{CORE}/lib.rs",
@@ -100,13 +101,24 @@ MUTATIONS = [
      "        || plan.context() != &manifest.digest()\n", ""),
     ("store not tied to an agent", f"{NATIVE}/engine.rs",
      "Some(owner) if owner.as_slice() != agent.as_bytes() => {", "Some(owner) if false && owner.is_empty() => {"),
+    ("dev key permissions not checked", f"{NATIVE}/keys.rs",
+     "if metadata.permissions().mode() & 0o077 != 0 {", "if false {"),
+    ("dev key symlink followed", f"{NATIVE}/keys.rs",
+     "if !metadata.is_file() {", "if false {"),
+    ("dev key length not checked", f"{NATIVE}/keys.rs",
+     "if metadata.len() != 32 {", "if false {"),
+    ("dev key created world readable", f"{NATIVE}/keys.rs",
+     ".mode(0o600)", ".mode(0o644)"),
+    ("all-zero master key accepted", f"{NATIVE}/keys.rs",
+     "if key == [0; 32] {", "if false {"),
 ]
 
 
 def run_tests() -> tuple[bool, bool]:
     """Returns (built, all passed)."""
     result = subprocess.run(
-        ["cargo", "test", "-p", "sss-core", "-p", "sss-native", "--quiet"],
+        ["cargo", "test", "-p", "sss-core", "-p", "sss-native",
+         "--features", f"sss-native/{DEV_KEY}", "--quiet"],
         capture_output=True, text=True, timeout=300,
     )
     built = "could not compile" not in result.stderr
@@ -114,6 +126,15 @@ def run_tests() -> tuple[bool, bool]:
 
 
 def main() -> int:
+    # Every mutant counts as killed when a test fails, so a tree that already
+    # fails would score perfectly.
+    built, passed = run_tests()
+    if not (built and passed):
+        print("BASELINE FAILED: the unmutated tree does not pass")
+        return 1
+    print("baseline passes")
+    sys.stdout.flush()
+
     survivors, unbuilt = [], []
     for name, path, old, new in MUTATIONS:
         file = Path(path)

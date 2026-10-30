@@ -3,12 +3,27 @@
 .DS_Store
 
 # Generated Holochain bundles
-/dnas/sss/workdir/*.dna
-/workdir/*.happ
+*.dna
+*.happ
 
 # Local demo state. Never commit a store or a development master key.
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
 *.masterkey
+*.key
+*.pem
+*.p12
+*.pfx
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
 /.demo
+
+# Local tooling
+/result
+/result-*
+.direnv/
+*.log

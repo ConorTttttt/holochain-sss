@@ -1,0 +1,61 @@
+# The expensive suite: real conductors, the full-workspace lint and both
+# demonstration cases. Started by hand, never on push. It needs about 12 GB of
+# target directory on top of the Nix closure, hence the disk cleanup. Whether a
+# hosted runner can finish it has not been established, so `runner` accepts a
+# self-hosted label. See docs/RELEASE_CHECKLIST.md.
+name: Conductors
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner label
+        default: ubuntu-24.04
+        type: string
+      repeats:
+        description: Times to run the suite
+        default: "3"
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Explicit, because only this form sets pipefail.
+    shell: bash
+
+jobs:
+  conductors:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space on hosted runners
+        if: ${{ !contains(inputs.runner, 'self-hosted') }}
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          tool-cache: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: holochain-ci
+      - name: Clippy, whole workspace
+        run: nix develop --command cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Conductor suite
+        env:
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          for run in $(seq 1 "$REPEATS"); do
+            SSS_RESULTS_DIR="$PWD/conductor-results/run-$run" \
+              nix develop --command scripts/test-conductors-isolated.sh
+          done
+      - name: Demonstration, two and three guardians offline
+        run: nix develop --command scripts/demo.sh --check
+      - name: Keep results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conductor-results
+          path: conductor-results
+          if-no-files-found: error

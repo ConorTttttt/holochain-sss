@@ -172,12 +172,36 @@ Tested in `the_inbound_grant_exposes_only_receive_sealed`.
 
 ## Key management and storage
 
-**Production blocker.** `DevKeyFile` keeps the master key in a file beside the
-database, protected only by permissions. It exists so the project runs on a
-developer machine. A deployment must implement `MasterKeySource` over an OS
-keychain, HSM or Lair. The `Lair`-held agent key is not used for storage, and no
-such integration exists yet. A hardcoded or unencrypted fallback is deliberately
-not offered.
+**Production blocker: no production key source exists.** A deployment must implement
+`MasterKeySource` over an OS keychain, HSM or Lair. The `Lair`-held agent key is not
+used for storage, and no such integration exists yet. A hardcoded or unencrypted
+fallback is deliberately not offered: `SecureStore::open` takes a `MasterKey` and has
+no default, and the store never writes that key anywhere
+(`a_store_never_writes_its_master_key_to_disk`).
+
+**`DevKeyFile` is not key protection.** It keeps the master key in a plain 32-byte
+file, normally beside the database. It defends against a stolen database file and
+against other users on the machine, and nothing else. Anything running as the same
+user, any backup or disk image containing the file, and root can read the key and
+decrypt the store. It adds no passphrase, no rotation and no hardware protection.
+
+| Guard | Evidence |
+|---|---|
+| Absent unless the `insecure-dev-keyfile` feature is enabled. Off by default. | `compile_fail` doctest in `keys.rs`, with the same code as positive control under the feature |
+| No crate in this workspace enables the feature. | `scripts/check-key-boundary.sh` |
+| A release build with the feature does not compile. | `scripts/check-key-boundary.sh` |
+| The constructor is named `insecure_for_development`, and each load prints a warning to stderr. | `keys.rs` |
+| Refuses group or other access, symlinks, wrong lengths and an all-zero key. | `crates/sss-native/tests/dev_key_file.rs`, mutation checks |
+
+Limits of these guards: Cargo features unify, so one dependency enabling the feature
+enables it for a whole debug build. A profile that sets `debug-assertions = true` in
+release also passes the release check. Both need deliberate configuration, but they
+are guards against accidents, not against a determined developer. The file check and
+the open are separate steps, so a process running as the same user could race them.
+The file format is Unix-only.
+
+The conductor tests and `social-recovery` do not use `DevKeyFile`. They generate a
+random master key per agent and hold it in memory for the life of the process.
 
 The store provides authenticated encryption per row, bound to the row's identity;
 WAL with `synchronous=FULL`; transactional updates in which a message's replay slot
@@ -210,29 +234,36 @@ redacted `Debug` output. No log statement handles them. Limits:
 
 ## Dependency advisories
 
-`cargo audit` reports 12 vulnerabilities against this lockfile. None is in the
-dependency tree of `sss-core`, `sss-protocol`, `sss-native` or either zome. All come
-through the Holochain conductor stack, which only `sss-integration` links here, but
-which any deployment runs: `quinn-proto` (remote panic and memory exhaustion),
-`zip`, `zstd`, `zstd-safe` and `ruzstd`. They cannot be resolved from this workspace,
-as the fixes need versions Holochain 0.7.1 does not accept. Re-audit when moving
-to a newer Holochain.
+`cargo audit` reports 12 vulnerabilities and 18 warnings against this lockfile, none
+of them in `sss-core`, `sss-protocol`, `sss-native`, `sss-holochain` or either zome.
+All come through the Holochain 0.7.1 stack, which only `sss-integration` and
+`social-recovery` link here, but which any deployment runs. The ones that matter are
+remote denial-of-service issues in `quinn-proto`, pinned to exactly 0.11.14 by
+`holochain_p2p`. See `ADVISORIES.md` for each finding, its reach and any fix.
+
+## Unexplained crash
+
+Once in 192 conductor test processes, a process aborted with a glibc heap-corruption
+error during shutdown, after its test had passed. The cause is unknown. See "Verification
+record" in `ROADMAP.md`. Heap corruption can be a security issue, so treat this as open.
 
 ## Production blockers
 
 1. Independent security review of this code and of `vsss-rs`. No audit report for
    the latter could be located.
-2. A real `MasterKeySource`, with key backup and rotation.
+2. A real `MasterKeySource`, with key backup and rotation. `DevKeyFile` is not one.
 3. Anti-rollback for the store.
 4. Forward secrecy for delivery channels, or a policy on chain retention.
 5. Guardian-facing approval UX with out-of-band confirmation.
 6. Transport-level denial-of-service resistance.
 7. A sidecar deployment model, with a defined trust relationship to the conductor.
 8. Upstream polynomial zeroization in `vsss-rs`.
+9. A Holochain release free of the advisories in `ADVISORIES.md`.
+10. An explanation for the heap-corruption abort above.
 
 ## Test coverage of these claims
 
-`scripts/mutation-check.sh` disables 45 individual checks in `sss-core` and
+`scripts/mutation-check.sh` disables 50 individual checks in `sss-core` and
 `sss-native`, one at a time, and confirms a test fails each time. An early run left
 nine alive, which is how several of the tests named above came to exist. It covers
 the native layer only. Checks in the zomes and in `SssNode` are exercised by the
@@ -241,4 +272,6 @@ security.
 
 ## Reporting
 
-No vulnerability-handling process exists yet, as this is an unreleased prototype.
+No vulnerability-handling process exists yet, as this is an experimental prototype.
+Report suspected vulnerabilities privately to the repository owner, not in a public
+issue. Do not treat this as a response commitment.

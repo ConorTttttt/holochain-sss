@@ -49,8 +49,9 @@ let mut node = SssNode::open(caller, store).await?;
 node.ensure_key_registered().await?;
 ```
 
-Provision the master key from a real key service. `DevKeyFile` is for development
-only; see `SECURITY.md`.
+Provision the master key from a real key service, by implementing `MasterKeySource`.
+None ships yet. `DevKeyFile` is for development only and exists only with the
+`insecure-dev-keyfile` feature; see `SECURITY.md`.
 
 Call `poll()` on a timer, or whenever your UI opens. It is the only thing that moves
 messages, so an agent that never polls never sees requests and never retries sends.

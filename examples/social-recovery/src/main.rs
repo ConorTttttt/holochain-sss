@@ -5,8 +5,7 @@
 //! guardians, and recover from the rest.
 //!
 //! ```text
-//! scripts/build-happ.sh
-//! cargo run -p social-recovery -- --guardians 5 --threshold 3 --offline 2
+//! scripts/demo.sh --guardians 5 --threshold 3 --offline 2
 //! ```
 //!
 //! Every approval here is automatic because this is a demonstration. In a real
@@ -182,8 +181,21 @@ async fn main() -> ExitCode {
     }
     if approvals < threshold {
         println!("Only {approvals} of the {threshold} guardians needed are available.");
-        println!("Recovery cannot complete, which is the scheme working as designed.");
-        return ExitCode::FAILURE;
+        // Attempt it anyway: the refusal must come from the engine, not this count.
+        net.agents[0]
+            .poll_until(WAIT, |_, node| {
+                usize::from(node.get_recovery_status(&request_id).unwrap().collected) == approvals
+            })
+            .await
+            .unwrap();
+        return match net.agents[0].node.complete_recovery(&request_id) {
+            Err(error) => {
+                println!("Recovery refused: {error}");
+                println!("This is the scheme working as designed.");
+                ExitCode::FAILURE
+            }
+            Ok(_) => panic!("recovery completed below the threshold"),
+        };
     }
 
     net.agents[0]
