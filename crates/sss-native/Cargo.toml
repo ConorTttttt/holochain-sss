@@ -1,0 +1,23 @@
+[package]
+name = "sss-native"
+description = "Native trusted side of holochain-sss: sealed channels, encrypted share storage and the recovery state machines."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sss-core = { path = "../sss-core" }
+sss-protocol = { path = "../sss-protocol" }
+crypto_box = { workspace = true }
+chacha20poly1305 = { workspace = true }
+curve25519-dalek = { workspace = true }
+hkdf = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

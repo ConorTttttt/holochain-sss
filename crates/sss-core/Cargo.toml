@@ -1,0 +1,17 @@
+[package]
+name = "sss-core"
+description = "Shamir secret sharing of 256-bit keys with authenticated reconstruction. No Holochain dependency."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vsss-rs = { workspace = true }
+getrandom = { workspace = true }
+rand_core = { workspace = true }
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }

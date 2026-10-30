@@ -1,0 +1,17 @@
+manifest_version: '0'
+name: sss
+integrity:
+  network_seed: null
+  properties: null
+  zomes:
+  - name: sss_integrity
+    hash: null
+    path: ../../../target/wasm32-unknown-unknown/release/sss_integrity.wasm
+    dependencies: null
+coordinator:
+  zomes:
+  - name: sss
+    hash: null
+    path: ../../../target/wasm32-unknown-unknown/release/sss.wasm
+    dependencies:
+    - name: sss_integrity

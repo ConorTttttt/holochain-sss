@@ -1,0 +1,16 @@
+[package]
+name = "sss"
+description = "Encrypted transport and non-secret coordination for holochain-sss."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hdk = { workspace = true }
+serde = { workspace = true }
+sss_integrity = { path = "../../integrity/sss_integrity" }
+sss-protocol = { path = "../../../../../crates/sss-protocol" }

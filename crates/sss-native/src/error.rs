@@ -1,0 +1,113 @@
+use std::fmt;
+
+use sss_core::SssError;
+use sss_protocol::ProtocolError;
+
+/// Errors from native operations. No variant carries secret material.
+#[derive(Debug)]
+pub enum Error {
+    /// Sharing or reconstruction failed.
+    Sss(SssError),
+    /// Protocol data was malformed.
+    Protocol(ProtocolError),
+    /// The database failed.
+    Storage(rusqlite::Error),
+    /// A local state record could not be decoded.
+    StateEncoding,
+    /// Master key does not open this store, or the store's key check is corrupt.
+    WrongMasterKey,
+    /// Stored data failed authentication.
+    StoreCorrupted,
+    /// Master key is missing, malformed or insecurely stored.
+    MasterKey(&'static str),
+    /// The share's epoch is below the store's rollback floor.
+    StaleEpoch,
+    /// A different share already exists for this plan and epoch.
+    ShareConflict,
+    /// A key is all zeros or has low order.
+    WeakPublicKey,
+    /// Encryption or decryption failed.
+    Crypto,
+    /// A packet is not addressed to any key held here.
+    WrongRecipient,
+    /// No author-signed binding authorizes the packet's sender key. The DHT may
+    /// simply not have delivered it yet, so this one is worth retrying.
+    SenderKeyUnavailable,
+    /// The sender key disagrees with a binding or a pinned key.
+    UntrustedSenderKey,
+    /// The decrypted context disagrees with the delivery.
+    ContextMismatch(&'static str),
+    /// A sender reused a message slot for different content.
+    ReplayConflict,
+    /// No such plan is known locally.
+    UnknownPlan,
+    /// No such recovery request is known locally.
+    UnknownRequest,
+    /// The agent is not authorized for this operation.
+    NotAuthorized,
+    /// Too few guardians have accepted for shares to be distributed.
+    EnrolmentIncomplete {
+        /// Acceptances so far.
+        accepted: usize,
+        /// The manifest's enrolment policy.
+        required: usize,
+    },
+    /// The operation does not apply in the current state.
+    WrongState(&'static str),
+    /// The recovery request lifetime is invalid or has elapsed.
+    RequestExpired,
+    /// This guardian already answered this request.
+    AlreadyAnswered,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sss(error) => write!(f, "{error}"),
+            Self::Protocol(error) => write!(f, "{error}"),
+            Self::Storage(error) => write!(f, "storage error: {error}"),
+            Self::StateEncoding => write!(f, "local state record could not be decoded"),
+            Self::WrongMasterKey => write!(f, "master key does not open this store"),
+            Self::StoreCorrupted => write!(f, "stored data failed authentication"),
+            Self::MasterKey(reason) => write!(f, "master key unavailable: {reason}"),
+            Self::StaleEpoch => write!(f, "epoch is below the store's rollback floor"),
+            Self::ShareConflict => write!(f, "a different share exists for this plan and epoch"),
+            Self::WeakPublicKey => write!(f, "public key is zero or has low order"),
+            Self::Crypto => write!(f, "encryption or decryption failed"),
+            Self::WrongRecipient => write!(f, "packet is not addressed to a key held here"),
+            Self::SenderKeyUnavailable => write!(f, "sender key binding not available yet"),
+            Self::UntrustedSenderKey => write!(f, "sender key is not bound to the sender"),
+            Self::ContextMismatch(reason) => write!(f, "message context mismatch: {reason}"),
+            Self::ReplayConflict => write!(f, "message slot reused with different content"),
+            Self::UnknownPlan => write!(f, "unknown plan"),
+            Self::UnknownRequest => write!(f, "unknown recovery request"),
+            Self::NotAuthorized => write!(f, "agent is not authorized"),
+            Self::EnrolmentIncomplete { accepted, required } => {
+                write!(f, "{accepted} guardians accepted, {required} required")
+            }
+            Self::WrongState(reason) => write!(f, "wrong state: {reason}"),
+            Self::RequestExpired => write!(f, "recovery request lifetime invalid or elapsed"),
+            Self::AlreadyAnswered => write!(f, "request already answered"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<SssError> for Error {
+    fn from(error: SssError) -> Self {
+        Self::Sss(error)
+    }
+}
+
+impl From<ProtocolError> for Error {
+    fn from(error: ProtocolError) -> Self {
+        Self::Protocol(error)
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error)
+    }
+}

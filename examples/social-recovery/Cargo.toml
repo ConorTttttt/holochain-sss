@@ -1,0 +1,12 @@
+[package]
+name = "social-recovery"
+description = "Five guardians recover a lost vault key across real conductors."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sss-integration = { path = "../../tests" }
+sss-holochain = { path = "../../adapters/holochain" }
+tokio = { workspace = true }

@@ -1,0 +1,14 @@
+/target
+**/*.swp
+.DS_Store
+
+# Generated Holochain bundles
+/dnas/sss/workdir/*.dna
+/workdir/*.happ
+
+# Local demo state. Never commit a store or a development master key.
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.masterkey
+/.demo

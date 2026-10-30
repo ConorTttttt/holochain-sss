@@ -1,0 +1,16 @@
+[package]
+name = "sss-holochain"
+description = "Drives the holochain-sss engine through the coordinator zome."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Talk to a conductor's app interface over its WebSocket.
+websocket = ["dep:holochain_client"]
+
+[dependencies]
+sss-native = { path = "../../crates/sss-native" }
+serde = { workspace = true }
+holochain_client = { version = "=0.9.1", optional = true }
