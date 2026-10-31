@@ -5,7 +5,7 @@
 #   scripts/diag/run-test.sh <binary> <test> <runs> <jobs> <out-dir>
 #
 # Each line of <out-dir>/ledger.txt reads
-#   <class> code=<status> signal=<n> printed_pass=<0|1> <seconds>s run=<n>
+#   <class> code=<status> signal=<n> printed_pass=<0|1> pid=<n> start=<ticks> <seconds>s run=<n>
 # where <class> is one of pass, assertion, timeout, signal, abnormal.
 # "signal" and "abnormal" are failures even when the test had printed a pass.
 #
@@ -17,7 +17,11 @@
 # local variables, so they do not contain such values.
 #
 # Needs a kernel core_pattern that honours `ulimit -c`. With Apport, cores land
-# in /var/lib/apport/coredump, which is where this looks for them.
+# in /var/lib/apport/coredump, which is where this looks for them. A core is kept
+# only if scripts/diag/core-identity.py ties it to the exact process and build;
+# otherwise ledger-notes.txt says why not. Set SSS_DIAG_CORE_WAIT to change how
+# long to wait for a core to appear, in seconds. Apport keeps five cores per user,
+# so a burst of crashes can displace one before it is copied here.
 set -euo pipefail
 [ $# -eq 5 ] || { sed -n 2,6p "$0" >&2; exit 2; }
 binary=$(readlink -f "$1"); test=$2; runs=$3; jobs=$4; out=$5
@@ -28,11 +32,12 @@ mkdir -p "$out"; chmod 700 "$out"; out=$(cd "$out" && pwd)
 census="$out/exit-census.so"
 [ -e "$census" ] || gcc -shared -fPIC -O1 -o "$census" "$here/exit-census.c"
 
+binary_sha256=$(sha256sum "$binary" | cut -d' ' -f1)
 {
   echo "commit=$(git -C "$root" rev-parse HEAD)"
   echo "dirty_files=$(git -C "$root" status --porcelain | wc -l)"
   echo "binary=$binary"
-  echo "binary_sha256=$(sha256sum "$binary" | cut -d' ' -f1)"
+  echo "binary_sha256=$binary_sha256"
   echo "test=$test runs=$runs jobs=$jobs started=$(date -Is)"
   echo "kernel=$(uname -r) cpus=$(nproc)"
   echo "core_pattern=$(cat /proc/sys/kernel/core_pattern)"
@@ -40,12 +45,14 @@ census="$out/exit-census.so"
   echo "abort_control=${SSS_DIAG_ABORT_AT_EXIT:-0}"
 } >> "$out/build-info.txt"
 
-export binary test out census root
+export binary binary_sha256 test out census root
 export SSS_DIAG_TIMEOUT="${SSS_DIAG_TIMEOUT:-900}"
 export SSS_DIAG_MAX_CORES="${SSS_DIAG_MAX_CORES:-3}"
+export SSS_DIAG_CORE_WAIT="${SSS_DIAG_CORE_WAIT:-120}"
+export here
 
 one() {
-  local run=$1 log="$out/$1.log" started code=0 class signal=0 pass core kept
+  local run=$1 log="$out/$1.log" started code=0 class signal=0 pass core kept start
   started=$(date +%s)
   # The test runs as a direct child, so `wait` reports its real status. timeout(1)
   # is not used: its reporting of a child killed by a signal varies by version.
@@ -55,6 +62,9 @@ one() {
     LD_PRELOAD="$census" exec "$binary" --exact "$test" --nocapture
   ) > "$log" 2>&1 &
   local child=$!
+  # Stays readable until `wait` below reaps the process. The process start time
+  # follows the last ")", as the command name may contain anything.
+  start=$(sed 's/.*) //' "/proc/$child/stat" 2>/dev/null | cut -d' ' -f20 || true)
   ( limit=$(( $(date +%s) + SSS_DIAG_TIMEOUT ))
     while kill -0 "$child" 2>/dev/null; do
       if [ "$(date +%s)" -ge "$limit" ]; then
@@ -75,13 +85,14 @@ one() {
   elif [ "$code" -eq 101 ]; then class=assertion
   elif [ "$code" -eq 0 ] && [ "$pass" -ge 1 ]; then class=pass
   else class=abnormal; fi
-  echo "$class code=$code signal=$signal printed_pass=$pass $(( $(date +%s) - started ))s run=$run" >> "$out/ledger.txt"
+  echo "$class code=$code signal=$signal printed_pass=$pass pid=$child start=${start:-unknown} $(( $(date +%s) - started ))s run=$run" >> "$out/ledger.txt"
 
   [ "$class" = signal ] || return 0
+  core=$(python3 "$here/core-identity.py" find --binary "$binary" --pid "$child" \
+    --start "${start:-0}" --sha256 "$binary_sha256" --wait "$SSS_DIAG_CORE_WAIT" 2>> "$out/ledger-notes.txt" || true)
+  [ -n "$core" ] || { echo "run $run: no core attributed" >> "$out/ledger-notes.txt"; return 0; }
   ( flock 9
-    core=$(ls -t /var/lib/apport/coredump/core.* 2>/dev/null | grep "$(basename "$binary")" | head -1 || true)
     kept=$(ls "$out"/*.core 2>/dev/null | wc -l)
-    [ -n "$core" ] || { echo "run $run: no core found" >> "$out/ledger-notes.txt"; exit 0; }
     if [ "$kept" -lt "$SSS_DIAG_MAX_CORES" ]; then
       cp "$core" "$out/$run.core"; chmod 600 "$out/$run.core"
       gdb -q -batch -nx -ex 'set pagination off' -ex 'info threads' \
