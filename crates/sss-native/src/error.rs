@@ -3,6 +3,25 @@ use std::fmt;
 use sss_core::SssError;
 use sss_protocol::ProtocolError;
 
+/// What an inbox driver must do with a message that failed.
+///
+/// See [`Error::disposition`]. A sender drops a packet once the recipient's
+/// conductor has stored it, so only [`Disposition::Reject`] may end its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// The message is invalid here and always will be. Finish with it.
+    Reject,
+    /// The message refers to state that an earlier message might create. It is
+    /// invalid only if no earlier message is still waiting.
+    Reorder,
+    /// The message needs something only the network can supply. Keep it, and
+    /// carry on with later messages.
+    Hold,
+    /// This node failed, not the message. Nothing may be concluded about this or
+    /// any later message, so stop here until the fault clears.
+    Stop,
+}
+
 /// Errors from native operations. No variant carries secret material.
 #[derive(Debug)]
 pub enum Error {
@@ -58,6 +77,42 @@ pub enum Error {
     RequestExpired,
     /// This guardian already answered this request.
     AlreadyAnswered,
+    /// Too many packets await delivery. Delivering or expiring them frees room.
+    OutboxFull,
+}
+
+impl Error {
+    /// How a message that failed with this error must be treated. The match is
+    /// exhaustive so that a new variant has to be classified.
+    pub fn disposition(&self) -> Disposition {
+        match self {
+            Self::Storage(_)
+            | Self::StateEncoding
+            | Self::WrongMasterKey
+            | Self::StoreCorrupted
+            | Self::MasterKey(_)
+            | Self::OutboxFull => Disposition::Stop,
+            Self::SenderKeyUnavailable => Disposition::Hold,
+            Self::UnknownPlan | Self::WrongState(_) | Self::Sss(SssError::IncorrectEpoch) => {
+                Disposition::Reorder
+            }
+            Self::Sss(_)
+            | Self::Protocol(_)
+            | Self::StaleEpoch
+            | Self::ShareConflict
+            | Self::WeakPublicKey
+            | Self::Crypto
+            | Self::WrongRecipient
+            | Self::UntrustedSenderKey
+            | Self::ContextMismatch(_)
+            | Self::ReplayConflict
+            | Self::UnknownRequest
+            | Self::NotAuthorized
+            | Self::EnrolmentIncomplete { .. }
+            | Self::RequestExpired
+            | Self::AlreadyAnswered => Disposition::Reject,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -88,6 +143,7 @@ impl fmt::Display for Error {
             Self::WrongState(reason) => write!(f, "wrong state: {reason}"),
             Self::RequestExpired => write!(f, "recovery request lifetime invalid or elapsed"),
             Self::AlreadyAnswered => write!(f, "request already answered"),
+            Self::OutboxFull => write!(f, "outbox is full"),
         }
     }
 }

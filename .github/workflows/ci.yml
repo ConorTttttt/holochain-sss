@@ -48,6 +48,8 @@ jobs:
         run: nix develop --command cargo clippy --locked --target wasm32-unknown-unknown -p sss_integrity -p sss -- -D warnings
       - name: Native tests
         run: nix develop --command cargo test --locked
+      - name: Adapter tests
+        run: nix develop --command cargo test --locked -p sss-holochain
       - name: Native tests, development key file
         run: nix develop --command cargo test --locked -p sss-native --features insecure-dev-keyfile
       - name: Development key boundary

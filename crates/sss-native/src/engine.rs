@@ -33,6 +33,7 @@ use sss_protocol::{
 use zeroize::Zeroizing;
 
 use crate::channel::{validate_public_key, ChannelKey};
+use crate::error::Disposition;
 use crate::store::{MessageSlot, SecureStore, Tx};
 use crate::{Error, Result};
 
@@ -43,12 +44,20 @@ const KNOWN_PLANS: &str = "known-plans";
 const REQUESTS: &str = "requests";
 const OUTBOX: &str = "outbox";
 const INBOX_CURSOR: &str = "inbox-cursor";
+const INBOX_SETTLED: &str = "inbox-settled";
+const INBOX_HELD: &str = "inbox-held";
 const OUTBOX_COUNTER: &str = "outbox-counter";
 const REQUEST_ID_NONE: [u8; 32] = [0; 32];
 /// Sealed packets awaiting delivery are retained for this long by default.
 const DEFAULT_OUTBOX_TTL_MS: u64 = MAX_REQUEST_TTL_MS;
 /// Bound on queued packets, so a stalled network cannot grow the store forever.
-const MAX_OUTBOX: usize = 4096;
+const DEFAULT_MAX_OUTBOX: usize = 4096;
+/// A held message is given up only after this long and [`MAX_HOLD_ATTEMPTS`]
+/// retries, whichever comes later, so that a node left switched off for a week
+/// does not discard what is waiting for it. Without a limit, any agent could hold
+/// its messages here for good by sealing them under a key it never publishes.
+const MAX_HOLD_MS: u64 = MAX_REQUEST_TTL_MS;
+const MAX_HOLD_ATTEMPTS: u32 = 64;
 
 /// A plan and epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,6 +160,54 @@ pub struct Inbound {
     /// A binding fetched for `(sender, packet.sender_key)`, or `None` if the DHT
     /// has not yielded one yet.
     pub sender_binding: Option<KeyBindingRecord>,
+}
+
+/// Progress through the inbox, from [`Engine::begin_inbox`].
+///
+/// Inbox messages have chain positions. Every position up to the cursor is
+/// finished, and the cursor never passes a message that is not: one still held
+/// keeps it back, while later messages are recorded as settled one by one so that
+/// they are not handled twice. A process that dies mid-pass redoes at most the
+/// message it was on, which the replay ledger makes harmless.
+pub struct InboxPass {
+    cursor: u64,
+    settled: BTreeSet<u64>,
+    held: BTreeMap<u64, HeldMessage>,
+}
+
+impl InboxPass {
+    /// The position after which the inbox must be read.
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    /// True if the message at `sequence` needs no further handling.
+    pub fn is_settled(&self, sequence: u64) -> bool {
+        sequence <= self.cursor || self.settled.contains(&sequence)
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct HeldMessage {
+    first_held_ms: u64,
+    attempts: u32,
+}
+
+/// The outcome of [`Engine::process_inbox`].
+#[derive(Debug)]
+pub enum InboxOutcome {
+    /// The message took effect, durably, and is finished.
+    Applied(Event),
+    /// The message is invalid and is finished.
+    Rejected(Error),
+    /// The message is kept for a later pass. Later messages may proceed.
+    Held(Error),
+    /// The message was held for as long as the policy allows and is finished,
+    /// without having taken effect. See [`MAX_HOLD_MS`].
+    Abandoned(Error),
+    /// This node cannot process messages at present. The message is untouched.
+    /// End the pass: a later message might depend on this one.
+    Stopped(Error),
 }
 
 /// What a received message caused.
@@ -300,6 +357,7 @@ pub struct Engine {
     agent: AgentId,
     channel: ChannelKey,
     sessions: HashMap<[u8; 32], RecoverySession>,
+    max_outbox: usize,
 }
 
 fn plan_key(plan_id: &[u8; 32], epoch: u64) -> [u8; 40] {
@@ -355,6 +413,12 @@ fn packet_digest(packet: &SealedPacket) -> [u8; 32] {
     hash.finalize().into()
 }
 
+fn inbox_sequence(id: &[u8]) -> Result<u64> {
+    id.try_into()
+        .map(u64::from_be_bytes)
+        .map_err(|_| Error::StoreCorrupted)
+}
+
 fn random_id() -> [u8; 32] {
     sss_core::generate_plan_id()
 }
@@ -369,6 +433,7 @@ struct Seal<'a> {
     recipient: &'a AgentId,
     recipient_key: &'a [u8; 32],
     expires_at_ms: u64,
+    max_outbox: usize,
 }
 
 impl Seal<'_> {
@@ -386,8 +451,8 @@ impl Seal<'_> {
             recipient: self.recipient.clone(),
         };
         let packet = self.channel.seal(&context, payload, self.recipient_key)?;
-        if tx.list_records(OUTBOX)?.len() >= MAX_OUTBOX {
-            return Err(Error::WrongState("outbox is full"));
+        if tx.list_records(OUTBOX)?.len() >= self.max_outbox {
+            return Err(Error::OutboxFull);
         }
         let id = tx.counter(OUTBOX_COUNTER)? + 1;
         tx.set_counter(OUTBOX_COUNTER, id)?;
@@ -441,7 +506,14 @@ impl Engine {
             agent,
             channel,
             sessions: HashMap::new(),
+            max_outbox: DEFAULT_MAX_OUTBOX,
         })
+    }
+
+    /// Bounds the packets awaiting delivery. Queueing beyond this fails with
+    /// [`Error::OutboxFull`], so a stalled network cannot grow the store forever.
+    pub fn set_outbox_limit(&mut self, limit: usize) {
+        self.max_outbox = limit;
     }
 
     /// This agent's identity.
@@ -474,10 +546,102 @@ impl Engine {
         self.store.transaction(|tx| tx.counter(INBOX_CURSOR))
     }
 
-    /// Records inbox progress.
+    /// Moves the inbox cursor, for instance back to have messages read again.
     pub fn set_inbox_cursor(&mut self, cursor: u64) -> Result<()> {
         self.store
             .transaction(|tx| tx.set_counter(INBOX_CURSOR, cursor))
+    }
+
+    /// Starts a pass over the inbox. Read messages after [`InboxPass::cursor`],
+    /// oldest first, give each one not yet settled to [`Engine::process_inbox`],
+    /// and end with [`Engine::finish_inbox`].
+    pub fn begin_inbox(&mut self) -> Result<InboxPass> {
+        self.store.transaction(|tx| {
+            let mut settled = BTreeSet::new();
+            for (id, _) in tx.list_records(INBOX_SETTLED)? {
+                settled.insert(inbox_sequence(&id)?);
+            }
+            let mut held = BTreeMap::new();
+            for (id, value) in tx.list_records(INBOX_HELD)? {
+                held.insert(inbox_sequence(&id)?, decode(&value)?);
+            }
+            Ok(InboxPass {
+                cursor: tx.counter(INBOX_CURSOR)?,
+                settled,
+                held,
+            })
+        })
+    }
+
+    /// Handles the inbox message at chain position `sequence`, and records what
+    /// became of it. See [`Error::disposition`] for how failures are treated.
+    pub fn process_inbox(
+        &mut self,
+        pass: &mut InboxPass,
+        sequence: u64,
+        inbound: Inbound,
+        now_ms: u64,
+    ) -> Result<InboxOutcome> {
+        let error = match self.handle_inbound(inbound, now_ms) {
+            Ok(event) => {
+                self.settle_inbox(pass, sequence)?;
+                return Ok(InboxOutcome::Applied(event));
+            }
+            Err(error) => error,
+        };
+        let hold = match error.disposition() {
+            Disposition::Stop => return Ok(InboxOutcome::Stopped(error)),
+            Disposition::Reject => false,
+            Disposition::Reorder => pass.held.range(..sequence).next().is_some(),
+            Disposition::Hold => true,
+        };
+        if !hold {
+            self.settle_inbox(pass, sequence)?;
+            return Ok(InboxOutcome::Rejected(error));
+        }
+        let mut held = pass.held.get(&sequence).copied().unwrap_or(HeldMessage {
+            first_held_ms: now_ms,
+            attempts: 0,
+        });
+        held.attempts = held.attempts.saturating_add(1);
+        if held.attempts >= MAX_HOLD_ATTEMPTS
+            && now_ms.saturating_sub(held.first_held_ms) >= MAX_HOLD_MS
+        {
+            self.settle_inbox(pass, sequence)?;
+            return Ok(InboxOutcome::Abandoned(error));
+        }
+        self.store
+            .transaction(|tx| put(tx, INBOX_HELD, &sequence.to_be_bytes(), &held))?;
+        pass.held.insert(sequence, held);
+        Ok(InboxOutcome::Held(error))
+    }
+
+    fn settle_inbox(&mut self, pass: &mut InboxPass, sequence: u64) -> Result<()> {
+        let id = sequence.to_be_bytes();
+        self.store.transaction(|tx| {
+            tx.delete_record(INBOX_HELD, &id)?;
+            tx.put_record(INBOX_SETTLED, &id, &[])
+        })?;
+        pass.held.remove(&sequence);
+        pass.settled.insert(sequence);
+        Ok(())
+    }
+
+    /// Moves the cursor up to the first message not finished.
+    pub fn finish_inbox(&mut self, pass: InboxPass) -> Result<()> {
+        let highest = pass.settled.last().copied().unwrap_or(pass.cursor);
+        let cursor = pass
+            .held
+            .keys()
+            .next()
+            .map_or(highest, |first| first.saturating_sub(1))
+            .max(pass.cursor);
+        self.store.transaction(|tx| {
+            for sequence in pass.settled.range(..=cursor) {
+                tx.delete_record(INBOX_SETTLED, &sequence.to_be_bytes())?;
+            }
+            tx.set_counter(INBOX_CURSOR, cursor)
+        })
     }
 
     /// Queued packets in send order. Expired packets are discarded first.
@@ -580,6 +744,7 @@ impl Engine {
             store,
             agent,
             channel,
+            max_outbox,
             ..
         } = self;
         store.transaction(|tx| {
@@ -599,6 +764,7 @@ impl Engine {
                     recipient: &guardian.agent,
                     recipient_key: &guardian.encryption_key,
                     expires_at_ms: now_ms + DEFAULT_OUTBOX_TTL_MS,
+                    max_outbox: *max_outbox,
                 }
                 .queue(tx, &state.manifest)?;
             }
@@ -649,6 +815,7 @@ impl Engine {
             store,
             agent,
             channel,
+            max_outbox,
             ..
         } = self;
         store.transaction(|tx| {
@@ -697,6 +864,7 @@ impl Engine {
                     recipient: &guardian.agent,
                     recipient_key: &guardian.encryption_key,
                     expires_at_ms: now_ms + DEFAULT_OUTBOX_TTL_MS,
+                    max_outbox: *max_outbox,
                 }
                 .queue(tx, &payload)?;
             }
@@ -747,6 +915,7 @@ impl Engine {
             store,
             agent,
             channel,
+            max_outbox,
             ..
         } = self;
         store.transaction(|tx| {
@@ -766,6 +935,7 @@ impl Engine {
                 recipient: &manifest.owner,
                 recipient_key: &state.owner_key,
                 expires_at_ms: now_ms + DEFAULT_OUTBOX_TTL_MS,
+                max_outbox: *max_outbox,
             }
             .queue(tx, &manifest.digest())?;
             state.status = status;
@@ -801,6 +971,7 @@ impl Engine {
             store,
             agent,
             channel,
+            max_outbox,
             ..
         } = self;
         store.transaction(|tx| {
@@ -828,6 +999,7 @@ impl Engine {
                 recipient: &request.requester,
                 recipient_key: &body.destination_key,
                 expires_at_ms: body.expires_at_ms,
+                max_outbox: *max_outbox,
             }
             .queue(tx, &share.to_bytes())?;
             request.status = RequestStatus::Approved;
@@ -841,6 +1013,7 @@ impl Engine {
             store,
             agent,
             channel,
+            max_outbox,
             ..
         } = self;
         store.transaction(|tx| {
@@ -862,6 +1035,7 @@ impl Engine {
                 recipient: &request.requester,
                 recipient_key: &body.destination_key,
                 expires_at_ms: body.expires_at_ms,
+                max_outbox: *max_outbox,
             }
             .queue(tx, &body.plan_digest)?;
             request.status = RequestStatus::Declined;
@@ -924,6 +1098,7 @@ impl Engine {
             agent,
             channel,
             sessions,
+            max_outbox,
         } = self;
         let request_id = random_id();
         let destination = ChannelKey::generate();
@@ -958,6 +1133,7 @@ impl Engine {
                     recipient: &guardian.agent,
                     recipient_key: &guardian.encryption_key,
                     expires_at_ms,
+                    max_outbox: *max_outbox,
                 }
                 .queue(tx, &body)?;
             }
@@ -1063,7 +1239,9 @@ impl Engine {
             agent,
             channel,
             sessions,
+            max_outbox,
         } = self;
+        let max_outbox = *max_outbox;
         store.transaction(|tx| {
             if tx.record_message(&context, &digest)? == MessageSlot::Duplicate {
                 return Ok(Event::Duplicate);
@@ -1079,7 +1257,7 @@ impl Engine {
                 MessageKind::Accept => on_answer(tx, &context, &packet, &payload, plan, true),
                 MessageKind::Decline => on_answer(tx, &context, &packet, &payload, plan, false),
                 MessageKind::ShareDelivery => on_share_delivery(
-                    tx, agent, channel, &context, &packet, &payload, plan, now_ms,
+                    tx, agent, channel, &context, &packet, &payload, plan, now_ms, max_outbox,
                 ),
                 MessageKind::ShareAck => on_share_ack(tx, &context, &packet, &payload, plan),
                 MessageKind::RecoveryRequest => {
@@ -1241,6 +1419,7 @@ fn on_share_delivery(
     payload: &[u8],
     plan: PlanRef,
     now_ms: u64,
+    max_outbox: usize,
 ) -> Result<Event> {
     let key = plan_key(&plan.plan_id, plan.epoch);
     let mut state: GuardianPlan = get(tx, GUARDIAN_PLANS, &key)?.ok_or(Error::UnknownPlan)?;
@@ -1289,6 +1468,7 @@ fn on_share_delivery(
         recipient: &manifest.owner,
         recipient_key: &state.owner_key,
         expires_at_ms: now_ms + DEFAULT_OUTBOX_TTL_MS,
+        max_outbox,
     }
     .queue(tx, &digest)?;
     Ok(Event::ShareStored {

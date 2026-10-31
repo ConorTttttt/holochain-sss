@@ -5,6 +5,7 @@ from pathlib import Path
 
 CORE = "crates/sss-core/src"
 NATIVE = "crates/sss-native/src"
+ADAPTER = "adapters/holochain/src"
 DEV_KEY = "insecure-dev-keyfile"
 
 MUTATIONS = [
@@ -101,6 +102,24 @@ MUTATIONS = [
      "        || plan.context() != &manifest.digest()\n", ""),
     ("store not tied to an agent", f"{NATIVE}/engine.rs",
      "Some(owner) if owner.as_slice() != agent.as_bytes() => {", "Some(owner) if false && owner.is_empty() => {"),
+    ("full outbox rejects the message", f"{NATIVE}/error.rs",
+     "| Self::OutboxFull => Disposition::Stop,",
+     "=> Disposition::Stop,\n            Self::OutboxFull => Disposition::Reject,"),
+    ("local failure ends the message", f"{NATIVE}/engine.rs",
+     "Disposition::Stop => return Ok(InboxOutcome::Stopped(error)),", "Disposition::Stop => false,"),
+    ("cursor passes a held message", f"{NATIVE}/engine.rs",
+     ".map_or(highest, |first| first.saturating_sub(1))", ".map_or(highest, |_| highest)"),
+    ("settled message handled again", f"{NATIVE}/engine.rs",
+     "sequence <= self.cursor || self.settled.contains(&sequence)", "sequence <= self.cursor"),
+    ("message behind a held one rejected", f"{NATIVE}/engine.rs",
+     "Disposition::Reorder => pass.held.range(..sequence).next().is_some(),", "Disposition::Reorder => false,"),
+    ("held message given up on attempts alone", f"{NATIVE}/engine.rs",
+     "&& now_ms.saturating_sub(held.first_held_ms) >= MAX_HOLD_MS", "&& now_ms >= held.first_held_ms"),
+    ("held message given up on time alone", f"{NATIVE}/engine.rs",
+     "if held.attempts >= MAX_HOLD_ATTEMPTS\n            && ", "if "),
+    ("unsent counts failed attempts", f"{ADAPTER}/lib.rs",
+     "report.unsent = self.engine.pending_outbound(now_ms())?.len();",
+     "report.unsent = report.deliveries.iter().filter(|attempt| attempt.error.is_some()).count();"),
     ("dev key permissions not checked", f"{NATIVE}/keys.rs",
      "if metadata.permissions().mode() & 0o077 != 0 {", "if false {"),
     ("dev key symlink followed", f"{NATIVE}/keys.rs",
@@ -117,7 +136,7 @@ MUTATIONS = [
 def run_tests() -> tuple[bool, bool]:
     """Returns (built, all passed)."""
     result = subprocess.run(
-        ["cargo", "test", "-p", "sss-core", "-p", "sss-native",
+        ["cargo", "test", "-p", "sss-core", "-p", "sss-native", "-p", "sss-holochain",
          "--features", f"sss-native/{DEV_KEY}", "--quiet"],
         capture_output=True, text=True, timeout=300,
     )

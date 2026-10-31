@@ -14,7 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{de::DeserializeOwned, Serialize};
 use sss_native::engine::{
-    Engine, Event, Inbound, PendingApproval, PlanOptions, PlanRef, PlanStatus, RecoveryStatus,
+    Engine, Event, Inbound, InboxOutcome, PendingApproval, PlanOptions, PlanRef, PlanStatus,
+    RecoveryStatus,
 };
 use sss_native::protocol::api::{
     DeliveryStatus, InboxItem, InboxQuery, KeyBindingRecord, PlanCommitmentRecord,
@@ -112,11 +113,18 @@ pub struct PollReport {
     pub events: Vec<Event>,
     /// Messages refused, with the claimed sender and reason.
     pub rejected: Vec<(AgentId, Error)>,
-    /// Messages left for a later poll, awaiting a key binding.
+    /// Messages kept for a later poll: awaiting a key binding, or an earlier
+    /// message they may depend on.
     pub deferred: usize,
+    /// Messages kept for as long as the retention policy allows, and given up.
+    pub abandoned: Vec<(AgentId, Error)>,
+    /// Why this poll stopped reading the inbox early, if it did. The fault is this
+    /// node's, such as a full outbox or a failing store. No message is lost: the
+    /// next poll resumes from the same one.
+    pub stalled: Option<Error>,
     /// Packets delivered to recipients.
     pub sent: usize,
-    /// Packets kept in the outbox because a recipient was unreachable.
+    /// Packets left in the outbox when this poll finished.
     pub unsent: usize,
     /// Every delivery tried by this poll, for diagnosing a slow network.
     pub deliveries: Vec<DeliveryAttempt>,
@@ -472,21 +480,23 @@ impl<C: ZomeCaller> SssNode<C> {
     /// Sends what is queued, then handles everything received.
     pub async fn poll(&mut self) -> Result<PollReport, NodeError> {
         let mut report = PollReport::default();
-        let (sent, unsent) = self.flush(&mut report.deliveries).await?;
-        report.sent += sent;
-        report.unsent += unsent;
+        report.sent += self.flush(&mut report.deliveries).await?.0;
 
-        let mut cursor = self.engine.inbox_cursor()?;
-        let mut deferred_from = None;
-        loop {
+        let mut pass = self.engine.begin_inbox()?;
+        let mut after = pass.cursor();
+        'inbox: loop {
             let query = InboxQuery {
-                after_seq: cursor as u32,
+                after_seq: after as u32,
                 limit: INBOX_PAGE,
             };
             let items: Vec<InboxItem> = self.caller.call("get_inbox", query).await?;
             let page_size = items.len();
             for item in items {
-                cursor = u64::from(item.action_seq);
+                let sequence = u64::from(item.action_seq);
+                after = sequence;
+                if pass.is_settled(sequence) {
+                    continue;
+                }
                 // A failed lookup means the same as an absent one: the DHT cannot
                 // say yet. One unreachable peer must not stall the whole inbox,
                 // particularly just after a restart, before the network is up.
@@ -499,27 +509,28 @@ impl<C: ZomeCaller> SssNode<C> {
                     packet: item.packet,
                     sender_binding,
                 };
-                match self.engine.handle_inbound(inbound, now_ms()) {
-                    Ok(event) => report.events.push(event),
-                    Err(Error::SenderKeyUnavailable) => {
-                        report.deferred += 1;
-                        deferred_from.get_or_insert(u64::from(item.action_seq) - 1);
+                match self
+                    .engine
+                    .process_inbox(&mut pass, sequence, inbound, now_ms())?
+                {
+                    InboxOutcome::Applied(event) => report.events.push(event),
+                    InboxOutcome::Rejected(error) => report.rejected.push((item.sender, error)),
+                    InboxOutcome::Held(_) => report.deferred += 1,
+                    InboxOutcome::Abandoned(error) => report.abandoned.push((item.sender, error)),
+                    InboxOutcome::Stopped(error) => {
+                        report.stalled = Some(error);
+                        break 'inbox;
                     }
-                    Err(error) => report.rejected.push((item.sender, error)),
                 }
             }
             if page_size < INBOX_PAGE as usize {
                 break;
             }
         }
-        // Everything after the first deferred message is reprocessed next time.
-        // The replay ledger makes that harmless.
-        self.engine
-            .set_inbox_cursor(deferred_from.unwrap_or(cursor))?;
+        self.engine.finish_inbox(pass)?;
 
-        let (sent, unsent) = self.flush(&mut report.deliveries).await?;
-        report.sent += sent;
-        report.unsent += unsent;
+        report.sent += self.flush(&mut report.deliveries).await?.0;
+        report.unsent = self.engine.pending_outbound(now_ms())?.len();
         Ok(report)
     }
 

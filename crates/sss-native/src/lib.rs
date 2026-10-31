@@ -20,7 +20,7 @@ pub mod keys;
 pub mod store;
 pub mod vault;
 
-pub use error::Error;
+pub use error::{Disposition, Error};
 pub use sss_core::{generate_key, KEY_LEN};
 pub use sss_protocol as protocol;
 pub use zeroize::Zeroizing;

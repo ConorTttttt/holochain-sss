@@ -7575,7 +7575,10 @@ version = "0.1.0"
 dependencies = [
  "holochain_client",
  "serde",
+ "serde_json",
  "sss-native",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

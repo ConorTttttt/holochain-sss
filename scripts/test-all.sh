@@ -11,6 +11,7 @@ cargo clippy --locked -p sss-native --all-targets --features insecure-dev-keyfil
 RUSTFLAGS='--cfg getrandom_backend="custom"' \
   cargo clippy --locked --target wasm32-unknown-unknown -p sss_integrity -p sss -- -D warnings
 cargo test --locked
+cargo test --locked -p sss-holochain
 cargo test --locked -p sss-native --features insecure-dev-keyfile
 scripts/check-key-boundary.sh
 scripts/check-repo.sh

@@ -16,3 +16,8 @@ insecure-dev-keyfile = ["sss-native/insecure-dev-keyfile"]
 sss-native = { path = "../../crates/sss-native" }
 serde = { workspace = true }
 holochain_client = { version = "=0.9.1", optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
