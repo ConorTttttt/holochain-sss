@@ -7,7 +7,9 @@
  * alive at the very end of the process.
  *
  * Setting SSS_DIAG_ABORT_AT_EXIT aborts after reporting. That is the positive
- * control proving a crash at this point is captured and classified.
+ * control proving a crash at this point is captured and classified. Setting
+ * SSS_DIAG_DOUBLE_FREE_AT_EXIT frees a block twice instead, which is the positive
+ * control for a sanitizer's allocator.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -75,6 +77,11 @@ static void census(void *unused) {
     fprintf(stderr, " %s=%d", tallies[i].name, tallies[i].count);
   fputc('\n', stderr);
   if (getenv("SSS_DIAG_ABORT_AT_EXIT")) abort();
+  if (getenv("SSS_DIAG_DOUBLE_FREE_AT_EXIT")) {
+    void *volatile block = malloc(64);
+    free(block);
+    free(block);
+  }
 }
 
 __attribute__((constructor)) static void install(void) {

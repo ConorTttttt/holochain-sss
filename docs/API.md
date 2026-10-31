@@ -162,7 +162,12 @@ let key = node.complete_recovery(&request_id)?; // Zeroizing<Vec<u8>>
 
 `poll()` sends queued packets, handles the inbox, and returns a `PollReport`:
 `events`, `rejected` messages with reasons, `deferred` messages awaiting a key
-binding, and counts of packets `sent` and `unsent`.
+binding, counts of packets `sent` and `unsent`, and `deliveries`, recording how long
+each attempt took and why it failed.
+
+Delivery is sequential, and a request lost in transit fails only at the network
+timeout (`request_timeout_s`, 60 seconds by default), so one `poll` can take that
+long. The packet stays in the encrypted outbox and the next `poll` retries it.
 
 A message that fails validation is reported and skipped, never retried. A message
 whose sender's binding has not reached this agent is deferred.

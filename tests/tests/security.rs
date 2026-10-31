@@ -14,7 +14,7 @@ use sss_holochain::sss_native::protocol::{
 use sss_holochain::sss_native::store::SecureStore;
 use sss_holochain::sss_native::{generate_key, Error};
 use sss_holochain::{NodeError, ZomeCaller};
-use sss_integration::{Agent, Network, WAIT};
+use sss_integration::{Agent, Network, RETRIED_DELIVERY_WAIT, WAIT};
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
@@ -697,9 +697,11 @@ async fn a_guardian_restart_between_request_and_approval_loses_nothing() {
     println!("right after restart: {sent} sent, {unsent} queued");
 
     // The network may still be coming up. An unsent share waits in the outbox,
-    // and it is `poll`, which a real client runs on a timer, that retries it.
+    // and it is `poll`, which a real client runs on a timer, that retries it. The
+    // first request after a restart can also vanish, which costs a whole network
+    // timeout before the retry that delivers it.
     net.agents[1]
-        .poll_until(WAIT, |report, _| report.unsent == 0)
+        .poll_until(RETRIED_DELIVERY_WAIT, |report, _| report.unsent == 0)
         .await
         .unwrap();
 
@@ -865,6 +867,13 @@ async fn a_share_for_an_offline_guardian_waits_encrypted_and_arrives_when_it_ret
         })
         .await
         .unwrap();
+
+    // The failed delivery says why, so that a stalled outbox can be diagnosed.
+    let report = net.agents[0].node.poll().await.unwrap();
+    assert!(report
+        .deliveries
+        .iter()
+        .any(|attempt| { attempt.recipient == net.agents[3].agent_id && attempt.error.is_some() }));
 
     net.bring_online(3).await;
     net.settle().await;

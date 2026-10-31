@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{de::DeserializeOwned, Serialize};
 use sss_native::engine::{
@@ -118,6 +118,19 @@ pub struct PollReport {
     pub sent: usize,
     /// Packets kept in the outbox because a recipient was unreachable.
     pub unsent: usize,
+    /// Every delivery tried by this poll, for diagnosing a slow network.
+    pub deliveries: Vec<DeliveryAttempt>,
+}
+
+/// One attempt to deliver a packet.
+#[derive(Clone, Debug)]
+pub struct DeliveryAttempt {
+    /// Who the packet was for.
+    pub recipient: AgentId,
+    /// How long the attempt took.
+    pub elapsed: Duration,
+    /// Why it failed, if it did. The packet then stays in the outbox.
+    pub error: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -261,7 +274,7 @@ impl<C: ZomeCaller> SssNode<C> {
     /// Invites the plan's guardians.
     pub async fn invite_guardians(&mut self, plan: PlanRef) -> Result<(usize, usize), NodeError> {
         self.engine.invite_guardians(plan, now_ms())?;
-        self.flush().await
+        self.flush(&mut Vec::new()).await
     }
 
     /// Accepts an invitation. Call only on a human's decision.
@@ -270,7 +283,7 @@ impl<C: ZomeCaller> SssNode<C> {
         plan: PlanRef,
     ) -> Result<(usize, usize), NodeError> {
         self.engine.accept_guardian_role(plan, now_ms())?;
-        self.flush().await
+        self.flush(&mut Vec::new()).await
     }
 
     /// Declines an invitation.
@@ -279,7 +292,7 @@ impl<C: ZomeCaller> SssNode<C> {
         plan: PlanRef,
     ) -> Result<(usize, usize), NodeError> {
         self.engine.decline_guardian_role(plan, now_ms())?;
-        self.flush().await
+        self.flush(&mut Vec::new()).await
     }
 
     /// Enrolment progress.
@@ -302,7 +315,7 @@ impl<C: ZomeCaller> SssNode<C> {
     ) -> Result<[u8; 32], NodeError> {
         let digest = self.engine.distribute_shares(plan, secret, now_ms())?;
         self.commit_plan(plan).await?;
-        self.flush().await?;
+        self.flush(&mut Vec::new()).await?;
         Ok(digest)
     }
 
@@ -415,7 +428,7 @@ impl<C: ZomeCaller> SssNode<C> {
             return Err(NodeError::PlanNotCommitted);
         }
         let (request_id, _) = self.engine.request_recovery(plan_id, now_ms(), ttl_ms)?;
-        self.flush().await?;
+        self.flush(&mut Vec::new()).await?;
         Ok(request_id)
     }
 
@@ -431,7 +444,7 @@ impl<C: ZomeCaller> SssNode<C> {
         request_id: [u8; 32],
     ) -> Result<(usize, usize), NodeError> {
         self.engine.approve_recovery_request(request_id, now_ms())?;
-        self.flush().await
+        self.flush(&mut Vec::new()).await
     }
 
     /// Refuses a recovery request.
@@ -440,7 +453,7 @@ impl<C: ZomeCaller> SssNode<C> {
         request_id: [u8; 32],
     ) -> Result<(usize, usize), NodeError> {
         self.engine.decline_recovery_request(request_id)?;
-        self.flush().await
+        self.flush(&mut Vec::new()).await
     }
 
     /// Progress of a recovery in this process.
@@ -459,7 +472,7 @@ impl<C: ZomeCaller> SssNode<C> {
     /// Sends what is queued, then handles everything received.
     pub async fn poll(&mut self) -> Result<PollReport, NodeError> {
         let mut report = PollReport::default();
-        let (sent, unsent) = self.flush().await?;
+        let (sent, unsent) = self.flush(&mut report.deliveries).await?;
         report.sent += sent;
         report.unsent += unsent;
 
@@ -504,7 +517,7 @@ impl<C: ZomeCaller> SssNode<C> {
         self.engine
             .set_inbox_cursor(deferred_from.unwrap_or(cursor))?;
 
-        let (sent, unsent) = self.flush().await?;
+        let (sent, unsent) = self.flush(&mut report.deliveries).await?;
         report.sent += sent;
         report.unsent += unsent;
         Ok(report)
@@ -534,7 +547,10 @@ impl<C: ZomeCaller> SssNode<C> {
 
     /// Sends queued packets, stopping for a recipient at its first failure so
     /// that one unreachable guardian costs one timeout per pass.
-    async fn flush(&mut self) -> Result<(usize, usize), NodeError> {
+    async fn flush(
+        &mut self,
+        attempts: &mut Vec<DeliveryAttempt>,
+    ) -> Result<(usize, usize), NodeError> {
         let pending = self.engine.pending_outbound(now_ms())?;
         let mut unreachable = BTreeSet::new();
         let (mut sent, mut unsent) = (0, 0);
@@ -547,8 +563,14 @@ impl<C: ZomeCaller> SssNode<C> {
                 recipient: outbound.recipient.clone(),
                 packet: outbound.packet,
             };
+            let started = Instant::now();
             let delivered: Result<DeliveryStatus, CallError> =
                 self.caller.call("send_sealed", input).await;
+            attempts.push(DeliveryAttempt {
+                recipient: outbound.recipient.clone(),
+                elapsed: started.elapsed(),
+                error: delivered.as_ref().err().map(|error| error.0.clone()),
+            });
             match delivered {
                 Ok(_) => {
                     self.engine.mark_delivered(outbound.id)?;
