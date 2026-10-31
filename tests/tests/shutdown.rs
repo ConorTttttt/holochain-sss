@@ -63,10 +63,16 @@ fn a_failed_test_still_stops_its_conductors_and_still_fails() {
 fn a_worker_that_has_not_finished_is_a_failure_with_no_files_open() {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let (finish, finished) = mpsc::channel::<()>();
+    let (running, started) = mpsc::channel();
     let worker = std::thread::Builder::new()
         .name("sqlx-sqlite-held".into())
-        .spawn(move || finished.recv())
+        .spawn(move || {
+            running.send(()).unwrap();
+            finished.recv()
+        })
         .unwrap();
+    // A thread has its name by the time its closure runs.
+    started.recv().unwrap();
     let failure = catch_unwind(|| with_conductors_within(Duration::from_millis(300), async {}))
         .expect_err("an unfinished worker must not pass as a complete shutdown");
     assert!(
