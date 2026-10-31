@@ -296,14 +296,14 @@ fn a_message_that_can_never_be_authenticated_is_given_up_within_the_policy() {
         outcome
     };
 
-    // A week of downtime is not enough on its own, nor are many retries.
+    // Neither a long silence nor many retries is enough on its own.
     assert!(matches!(attempt(&mut net, NOW), InboxOutcome::Held(_)));
     assert!(matches!(
         attempt(&mut net, NOW + 30 * DAY),
         InboxOutcome::Held(_)
     ));
     assert_eq!(engine(&mut net, 1).inbox_cursor().unwrap(), 2);
-    for _ in 0..61 {
+    for _ in 0..62 {
         assert!(matches!(
             attempt(&mut net, NOW + DAY),
             InboxOutcome::Held(_)
