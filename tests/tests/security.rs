@@ -179,6 +179,8 @@ async fn no_plaintext_share_or_key_reaches_any_conductor_database() {
             "secret {position} found as msgpack"
         );
     }
+
+    net.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -226,6 +228,8 @@ async fn private_entries_and_plan_metadata_stay_on_their_authors_conductors() {
             "plan id on conductor {other}"
         );
     }
+
+    net.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -244,6 +248,8 @@ async fn the_public_plan_commitment_is_a_bare_digest_signed_by_the_owner() {
     assert_eq!(Some(commitments[0].plan_digest), status.plan_digest);
     assert_eq!(commitments[0].author, owner);
     assert_eq!(commitments[0].epoch, 1);
+
+    net.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -330,6 +336,8 @@ async fn integrity_rejects_forged_public_records() {
         )
         .await;
     assert!(zero_digest.unwrap_err().0.contains("must not be zero"));
+
+    net.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -404,6 +412,8 @@ async fn the_inbound_grant_exposes_only_receive_sealed() {
         .await;
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0].sender, bob_id);
+    drop((apps, cells));
+    sss_integration::shutdown_conductors(vec![conductor]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -477,6 +487,8 @@ async fn a_forged_request_through_the_real_zomes_never_reaches_a_human() {
     ));
     assert!(matches!(report.rejected[1].1, Error::NotAuthorized));
     assert!(net.agents[1].node.pending_approvals().unwrap().is_empty());
+
+    net.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -540,6 +552,8 @@ async fn a_redelivered_packet_is_stored_once_and_acted_on_once() {
     let pending = net.agents[1].node.pending_approvals().unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].request_id, request_id);
+
+    net.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -624,6 +638,8 @@ async fn a_malicious_guardian_is_identified_and_an_honest_spare_completes_recove
     net.await_ready(0, request_id).await;
     let recovered = net.agents[0].node.complete_recovery(&request_id).unwrap();
     assert_eq!(recovered.as_slice(), key.as_slice());
+
+    net.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -650,6 +666,8 @@ async fn two_of_three_of_five_guardians_cannot_recover() {
             SssError::InsufficientShares { have: 2, need: 3 }
         )))
     ));
+
+    net.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -689,6 +707,8 @@ async fn a_guardian_restart_between_request_and_approval_loses_nothing() {
     net.await_ready(0, request_id).await;
     let recovered = net.agents[0].node.complete_recovery(&request_id).unwrap();
     assert_eq!(recovered.as_slice(), key.as_slice());
+
+    net.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -735,6 +755,8 @@ async fn replacing_shares_in_a_new_epoch_erases_the_old_and_still_recovers() {
     net.await_ready(0, request_id).await;
     let recovered = net.agents[0].node.complete_recovery(&request_id).unwrap();
     assert_eq!(recovered.as_slice(), key.as_slice());
+
+    net.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -778,6 +800,8 @@ async fn an_owner_who_lost_native_state_recovers_and_guardians_see_the_key_chang
     net.await_ready(0, request_id).await;
     let recovered = net.agents[0].node.complete_recovery(&request_id).unwrap();
     assert_eq!(recovered.as_slice(), key.as_slice());
+
+    net.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -870,6 +894,8 @@ async fn a_share_for_an_offline_guardian_waits_encrypted_and_arrives_when_it_ret
         })
         .await
         .unwrap();
+
+    net.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -905,4 +931,6 @@ async fn a_tampered_plan_is_not_accepted_without_the_owners_commitment() {
         .import_plan(&owner, &manifest, &other.plan.to_bytes())
         .await;
     assert!(matches!(forged, Err(NodeError::PlanNotCommitted)));
+
+    net.shutdown().await;
 }

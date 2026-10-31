@@ -24,6 +24,12 @@ use sss_holochain::{CallError, NodeError, PollReport, SssNode, ZomeCaller};
 /// Generous upper bound on one protocol step between conductors.
 pub const WAIT: Duration = Duration::from_secs(60);
 
+/// Upper bound on databases closing once their conductors have stopped. Holochain
+/// leaves idle connections to sqlx's pool maintenance, which runs every 30 seconds
+/// and closes those idle for 30, so closing takes up to 60 seconds. A test whose
+/// runtime stopped sooner would never run that maintenance at all.
+const RELEASE_WAIT: Duration = Duration::from_secs(120);
+
 /// Calls the `sss` zome through a conductor, as a native sidecar's client would.
 pub struct SweetCaller {
     conductor: SweetConductorHandle,
@@ -97,6 +103,59 @@ impl Agent {
     }
 }
 
+/// How many SQLite worker threads this process has. Linux only.
+pub fn database_threads() -> usize {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    tasks
+        .flatten()
+        .filter_map(|task| std::fs::read_to_string(task.path().join("comm")).ok())
+        .filter(|name| name.starts_with("sqlx-sqlite"))
+        .count()
+}
+
+/// Files under `roots` that this process has open.
+fn open_files_under(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let Ok(descriptors) = std::fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    descriptors
+        .flatten()
+        .filter_map(|descriptor| std::fs::read_link(descriptor.path()).ok())
+        .filter(|target| roots.iter().any(|root| target.starts_with(root)))
+        .collect()
+}
+
+/// Waits until nothing under `roots` is open. Returns what remains on timeout.
+async fn wait_for_release(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let deadline = Instant::now() + RELEASE_WAIT;
+    loop {
+        let held = open_files_under(roots);
+        if held.is_empty() || Instant::now() > deadline {
+            return held;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Stops `conductors` and waits until their databases are closed. Anything else
+/// holding their cells or handles must be dropped first.
+pub async fn shutdown_conductors(mut conductors: Vec<SweetConductor>) {
+    let mut roots = Vec::with_capacity(conductors.len());
+    for conductor in &mut conductors {
+        roots.push(conductor.db_path().to_path_buf());
+        if conductor.is_running() {
+            conductor.try_shutdown().await.expect("conductor shutdown");
+        }
+    }
+    drop(conductors);
+    let started = Instant::now();
+    let held = wait_for_release(&roots).await;
+    println!("databases released in {:?}", started.elapsed());
+    assert!(held.is_empty(), "databases still open: {held:?}");
+}
+
 /// `count` agents on `count` separate conductors, with published encryption keys.
 pub struct Network {
     /// Conductors, owned here so that a test can shut one down.
@@ -147,6 +206,24 @@ impl Network {
         };
         network.settle().await;
         network
+    }
+
+    /// Stops every conductor and waits until their databases are closed.
+    ///
+    /// `SweetConductor`'s `Drop` only spawns a shutdown on the test's runtime,
+    /// which is dropped when the test returns, so without this a test leaves its
+    /// conductors running until the process exits. Every test ends here, so that
+    /// a process has no conductor threads left when its exit handlers run.
+    pub async fn shutdown(self) {
+        let Self {
+            conductors,
+            agents,
+            directory,
+        } = self;
+        // Nodes and cells hold conductor handles and database connections.
+        drop(agents);
+        shutdown_conductors(conductors.into_inner()).await;
+        drop(directory);
     }
 
     /// Waits for every listed agent's DHT view to converge.

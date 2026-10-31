@@ -192,4 +192,7 @@ async fn a_guardian_over_a_real_app_websocket_completes_enrolment_and_recovery()
     net.await_ready(0, request_id).await;
     let recovered = net.agents[0].node.complete_recovery(&request_id).unwrap();
     assert_eq!(recovered.as_slice(), key.as_slice());
+
+    drop(sidecar);
+    net.shutdown().await;
 }

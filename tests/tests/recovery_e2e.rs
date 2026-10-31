@@ -128,4 +128,6 @@ async fn three_of_five_recovery_with_two_conductors_down() {
     // 8. The recovered key opens the original vault.
     let opened = vault::decrypt(&recovered, &sealed_vault).unwrap();
     assert_eq!(opened.as_slice(), b"contents of the vault");
+
+    net.shutdown().await;
 }
