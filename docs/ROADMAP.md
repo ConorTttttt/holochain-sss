@@ -140,12 +140,47 @@ and `holochain` 0.7.1, `hdk` 0.7.1, `hdi` 0.8.1. Only documentation changed afte
 **One crash remains unexplained.** In one of 192 test processes on this tree, in a
 pass with four jobs, `no_plaintext_share_or_key_reaches_any_conductor_database` passed
 and the process then aborted with glibc's `corrupted size vs. prev_size in fastbins`.
-That is heap corruption. It did not recur in eight further passes, and no core dump was
-captured, so the cause is unknown. All crates in this project forbid `unsafe` or use
-none, which points at native code in the Holochain stack, but this has not been shown.
+That is heap corruption. No core dump was captured, so the cause is unknown, and
+repeated attempts have not reproduced it.
+
+Across 1,152 later conductor test processes there was no heap abort: plain runs at 2,
+4 and 8 jobs, the full suite and the failing test under GDB, with `tcache` disabled,
+with glibc's malloc checking, and with Rust-only AddressSanitizer (48 processes, no
+reports). That makes it about 1 in 1,344 processes overall. Not recurring does not
+mean fixed. Three of those conditions change timing or allocation, and AddressSanitizer
+could not instrument the C code, so a stray write inside C would go unseen.
+
+| Suspect | Evidence | Status |
+| --- | --- | --- |
+| Project code | Crates forbid `unsafe` or use none, the test harness has none, and there is no custom global allocator | Unlikely. Not excluded through a safe API misuse of a dependency |
+| Shared state between tests | Each test runs in its own process, so tests share no heap | Rejected for the isolated runs |
+| Harness hiding the abort | Exit 134 was recorded as a failure despite the printed pass | Rejected |
+| OpenSSL cleanup racing SQLCipher | Holding the process open 20 s after `OPENSSL_cleanup`: 8 of 8 clean, and no SQLCipher crypto calls after cleanup in 3 probes (control: 51,754 calls in a normal run) | Rejected for those runs only |
+| Conductor teardown | At exit 112 threads are alive, including 84 `sqlx-sqlite-worker`. `SweetConductor::drop` only spawns shutdown, so exit can overtake it | Open. Consistent with the crash, not shown to cause it |
+| Concurrency, 2 against 4 jobs | Crash at 4 jobs once. Clean at 2, 3, 4, 6 and 8 | Inconclusive |
+| `zstd-safe` advisories | No zstd symbols in the test binary (positive controls: `sqlite3_open`, `OPENSSL_cleanup`) | Rejected for the test binary |
+| `lru`, `memmap2` advisories, other native dependencies | Linked into the test binary. No evidence for or against | Open |
+
+glibc reports corruption when it next touches the damaged chunk, so "after the test"
+is when it was detected. The damage may have happened earlier.
+
+**Restart test timing under load.** `a_guardian_restart_between_request_and_approval_loses_nothing`
+failed once in 192 runs with 7 jobs running, and twice in 80 runs at 8 jobs, on its
+60 second wait. With the wait raised to 300 seconds in a diagnostic build only, 80 of 80
+passed, the slowest taking 191 seconds. Delivery after a restart is therefore slow under
+load, not stuck, and the share stays in the encrypted outbox until it succeeds. The test
+is unchanged. It passed in all seven clean-clone passes at 2 and 4 jobs.
 
 Native tests are simulations and unit tests. Only the conductor tests and demos ran
 real conductors, each agent on its own, within one process on one machine. No test
 has run across separate machines, on a public network, or for an extended period.
 
-**CI:** both workflows passed `actionlint`, but neither has run on GitHub.
+**Clean clone of `8045d10`, pinned shell:** format, lints, native tests, key boundary,
+repository integrity, zome build, conductor suite, both demos, advisories (30 findings,
+0 new) and mutation check (50 of 50 killed) all passed. The isolated conductor suite
+passed seven times, four at 4 jobs and three at 2 jobs: 112 processes, 0 failures.
+
+**CI:** the `CI` workflow passed on `8045d10`
+([run 41133834475](https://github.com/ConorTttttt/holochain-sss/actions/runs/41133834475)),
+producing the same DNA hash as local builds. `Conductors` has not run on GitHub, because
+`workflow_dispatch` needs the workflow on the default branch.

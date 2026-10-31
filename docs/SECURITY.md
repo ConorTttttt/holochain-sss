@@ -243,9 +243,11 @@ remote denial-of-service issues in `quinn-proto`, pinned to exactly 0.11.14 by
 
 ## Unexplained crash
 
-Once in 192 conductor test processes, a process aborted with a glibc heap-corruption
-error during shutdown, after its test had passed. The cause is unknown. See "Verification
-record" in `ROADMAP.md`. Heap corruption can be a security issue, so treat this as open.
+Once in about 1,344 conductor test processes, a process aborted with a glibc
+heap-corruption error during shutdown, after its test had passed. It has not recurred in
+1,152 later processes, but it has not been reproduced or explained either, so it is not
+fixed. See "Verification record" in `ROADMAP.md`. Heap corruption can be a security
+issue, so treat this as open.
 
 ## Production blockers
 

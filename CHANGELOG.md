@@ -56,6 +56,8 @@ package version.
 - 12 advisories inherited from Holochain 0.7.1. See `docs/ADVISORIES.md`.
 - The dealer is trusted: no verifiable secret sharing.
 - No forward secrecy on enrolment, and store rollback is undetected.
-- One unexplained heap-corruption abort during shutdown, in 192 conductor test
-  processes. See `docs/ROADMAP.md`.
+- One unexplained heap-corruption abort during shutdown, in about 1,344 conductor
+  test processes. Not reproduced, not fixed. See `docs/ROADMAP.md`.
+- After a guardian restart, delivery can take minutes under heavy load, which can
+  exceed the 60 second wait in the restart test. No share is lost.
 - Tested on Linux x86-64 only, and never across separate machines.

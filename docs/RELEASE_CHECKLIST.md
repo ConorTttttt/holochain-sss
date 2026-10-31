@@ -11,12 +11,13 @@ this project production-ready. Evidence is in "Verification record" in `ROADMAP.
 | Conductor suite and both demonstration cases | Done locally |
 | Mutation check and advisory review | Done locally |
 | Key storage gated and documented | Done |
-| Secret scan of history and tracked files | Done. One commit, nothing found |
+| Secret scan of history and tracked files | Done. Nothing found |
 | Crate version 0.1.0; share, plan, packet and protocol formats all 1 | Confirmed, unchanged |
-| Changes committed | **Open** |
-| `CI` workflow green on GitHub | **Open.** Never run |
-| `Conductors` workflow green on GitHub, or a recorded manual run on the tagged commit | **Open.** Never run |
-| Heap-corruption abort disclosed | Done. Cause still unknown |
+| Changes committed | Done, on `release/v0.1.0-rc.1` |
+| `CI` workflow green on GitHub | Done for `8045d10`: run 41133834475. Must pass again on the tagged commit |
+| `Conductors` workflow green on GitHub, or a recorded manual run on the tagged commit | **Open.** Cannot run until the workflow is on `main`. Clean-clone manual run recorded for `8045d10` |
+| Heap-corruption abort disclosed | Done. Cause still unknown, so no public release |
+| Restart test timing under load disclosed | Done |
 | Decide repository visibility | **Open.** The repository is private |
 
 ## What CI covers
