@@ -161,15 +161,31 @@ could not instrument the C code, so a stray write inside C would go unseen.
 | `zstd-safe` advisories | No zstd symbols in the test binary (positive controls: `sqlite3_open`, `OPENSSL_cleanup`) | Rejected for the test binary |
 | `lru`, `memmap2` advisories, other native dependencies | Linked into the test binary. No evidence for or against | Open |
 
+**Stability investigation, branch `diag/stability-rc1`.** Status: mitigated but
+unconfirmed. The cause of the abort is still unknown, and no core dump of it exists.
+
+- Teardown fault, corrected. `SweetConductor`'s `Drop` spawns its shutdown on the test's
+  runtime, which stops when the test returns. Eight baseline runs reached their last exit
+  handler with 156 to 179 threads and 272 to 323 open database files. Every test now
+  stops its conductors and waits for their databases: 196 later processes ended with 25
+  to 27 threads and no open database file.
+- SQLite, SQLCipher, OpenSSL, libsodium and Rust were built with AddressSanitizer, and
+  disassembly confirmed checks in each C library. 40 processes on the old teardown and
+  40 on the new reported no error. A double free in a real conductor process was
+  detected. This run used the host glibc, not the pinned one, and did not reproduce the
+  original abort.
+- Core dumps need `ulimit -c unlimited` here. `scripts/diag/run-test.sh` sets it, and
+  aborted and timed-out control runs were classified correctly.
+
 glibc reports corruption when it next touches the damaged chunk, so "after the test"
 is when it was detected. The damage may have happened earlier.
 
 **Restart test timing under load.** `a_guardian_restart_between_request_and_approval_loses_nothing`
-failed once in 192 runs with 7 jobs running, and twice in 80 runs at 8 jobs, on its
-60 second wait. With the wait raised to 300 seconds in a diagnostic build only, 80 of 80
-passed, the slowest taking 191 seconds. Delivery after a restart is therefore slow under
-load, not stuck, and the share stays in the encrypted outbox until it succeeds. The test
-is unchanged. It passed in all seven clean-clone passes at 2 and 4 jobs.
+could miss its 60 second wait at 7 or 8 jobs. In 48 instrumented runs scheduler lag peaked
+at 9 ms, and in two runs the first request after the restart never reached the owner. It
+failed at Holochain's 60 second network timeout and the retry delivered in about 0.1
+seconds. The wait now allows that one retry, 150 seconds, and `PollReport` records every
+delivery attempt: 48 of 48 passed at 8 jobs. Why the request is lost is unknown.
 
 Native tests are simulations and unit tests. Only the conductor tests and demos ran
 real conductors, each agent on its own, within one process on one machine. No test
