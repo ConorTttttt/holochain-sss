@@ -7288,7 +7288,6 @@ version = "0.1.0"
 dependencies = [
  "sss-holochain",
  "sss-integration",
- "tokio",
 ]
 
 [[package]]
@@ -7585,6 +7584,7 @@ dependencies = [
 name = "sss-integration"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "holochain",
  "holochain_client",
  "holochain_serialized_bytes",

@@ -6,9 +6,14 @@
 //! test process, which in a deployment would be one sidecar per agent.
 
 use std::fmt;
+use std::future::Future;
+use std::ops::{Deref, DerefMut};
+use std::panic::{resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use holochain::prelude::{AgentPubKey, DnaFile};
 use holochain::sweettest::{
     await_consistency, SweetCell, SweetConductor, SweetConductorBatch, SweetConductorHandle,
@@ -28,11 +33,17 @@ pub const WAIT: Duration = Duration::from_secs(60);
 /// only at Holochain's 60 second network timeout, and the retry follows.
 pub const RETRIED_DELIVERY_WAIT: Duration = Duration::from_secs(150);
 
-/// Upper bound on databases closing once their conductors have stopped. Holochain
-/// leaves idle connections to sqlx's pool maintenance, which runs every 30 seconds
-/// and closes those idle for 30, so closing takes up to 60 seconds. A test whose
-/// runtime stopped sooner would never run that maintenance at all.
-const RELEASE_WAIT: Duration = Duration::from_secs(120);
+/// Upper bound on each stage of stopping: conductors, then database workers, then
+/// the runtime. Workers take up to 60 seconds; see [`with_conductors_within`].
+const STOP_WAIT: Duration = Duration::from_secs(90);
+
+/// Conductor tests in one process run in turn, because what they check at the end
+/// is that the whole process has no database workers left.
+static CONDUCTOR_TESTS: Mutex<()> = Mutex::new(());
+
+/// What a [`Network`] leaves for [`with_conductors`] if it is dropped running,
+/// which is what happens when a test panics.
+static LEFT_RUNNING: Mutex<Vec<Remains>> = Mutex::new(Vec::new());
 
 /// Calls the `sss` zome through a conductor, as a native sidecar's client would.
 pub struct SweetCaller {
@@ -94,6 +105,8 @@ impl Agent {
             combined.events.extend(report.events);
             combined.rejected.extend(report.rejected);
             combined.deferred = report.deferred;
+            combined.abandoned.extend(report.abandoned);
+            combined.stalled = report.stalled;
             combined.sent += report.sent;
             combined.unsent = report.unsent;
             combined.deliveries.extend(report.deliveries);
@@ -120,61 +133,136 @@ pub fn database_threads() -> usize {
         .count()
 }
 
-/// Files under `roots` that this process has open.
-fn open_files_under(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let Ok(descriptors) = std::fs::read_dir("/proc/self/fd") else {
-        return Vec::new();
-    };
-    descriptors
-        .flatten()
-        .filter_map(|descriptor| std::fs::read_link(descriptor.path()).ok())
-        .filter(|target| roots.iter().any(|root| target.starts_with(root)))
-        .collect()
-}
-
-/// Waits until nothing under `roots` is open. Returns what remains on timeout.
-async fn wait_for_release(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let deadline = Instant::now() + RELEASE_WAIT;
+/// Waits for this process's database workers to finish. Returns how many did not.
+///
+/// A worker closes its SQLite connection on its own thread, and SQLCipher releases
+/// the file before it finishes cleaning up, so closed files prove nothing. The
+/// thread having ended does.
+async fn wait_for_database_workers(wait: Duration) -> usize {
+    let deadline = Instant::now() + wait;
     loop {
-        let held = open_files_under(roots);
-        if held.is_empty() || Instant::now() > deadline {
-            return held;
+        let remaining = database_threads();
+        if remaining == 0 || Instant::now() > deadline {
+            return remaining;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-/// Stops `conductors` and waits until their databases are closed. Anything else
-/// holding their cells or handles must be dropped first.
-pub async fn shutdown_conductors(mut conductors: Vec<SweetConductor>) {
-    let mut roots = Vec::with_capacity(conductors.len());
-    for conductor in &mut conductors {
-        roots.push(conductor.db_path().to_path_buf());
-        if conductor.is_running() {
-            conductor.try_shutdown().await.expect("conductor shutdown");
+/// Runs `work` on a runtime of its own, then stops every conductor it left running
+/// and returns only once nothing of theirs remains. Each conductor test and the
+/// demonstration run inside this.
+///
+/// A panic in `work` is raised again afterwards, once cleanup is over. Otherwise
+/// this panics if anything failed to stop within the limits.
+pub fn with_conductors<T>(work: impl Future<Output = T>) -> T {
+    with_conductors_within(STOP_WAIT, work)
+}
+
+/// [`with_conductors`], with `wait` as the limit on each stage of stopping.
+pub fn with_conductors_within<T>(wait: Duration, work: impl Future<Output = T>) -> T {
+    let _turn = CONDUCTOR_TESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    let (outcome, problems) = runtime.block_on(async {
+        let outcome = AssertUnwindSafe(work).catch_unwind().await;
+        let left = std::mem::take(&mut *lock(&LEFT_RUNNING));
+        let mut problems = Vec::new();
+        for remains in left {
+            problems.extend(stop_conductors(remains.conductors.into_inner(), wait).await);
+        }
+        // A stopped conductor is never freed: its scheduler task and its network
+        // handler each hold it, so its database pools stay open with nothing to
+        // close them from outside. Only pool maintenance does, on this runtime, once
+        // a connection has been idle for 30 seconds. So the runtime must outlive it.
+        let unfinished = wait_for_database_workers(wait).await;
+        if unfinished > 0 {
+            problems.push(format!("{unfinished} database workers did not finish"));
+        }
+        (outcome, problems)
+    });
+    runtime.shutdown_timeout(wait);
+    match outcome {
+        Err(panic) => {
+            for problem in &problems {
+                eprintln!("incomplete shutdown after a failure: {problem}");
+            }
+            resume_unwind(panic)
+        }
+        Ok(value) => {
+            assert!(problems.is_empty(), "incomplete shutdown: {problems:?}");
+            value
         }
     }
-    drop(conductors);
-    let started = Instant::now();
-    let held = wait_for_release(&roots).await;
-    // Reported, not asserted: a connection can rarely outlive this after a
-    // conductor restart. `a_shut_down_network_leaves_no_database_threads` is the
-    // strict check, and scripts/diag/run-test.sh records what is left at exit.
-    println!(
-        "databases released in {:?}, {} files still open",
-        started.elapsed(),
-        held.len()
-    );
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Stops each conductor still running. Returns what went wrong.
+async fn stop_conductors(mut conductors: Vec<SweetConductor>, wait: Duration) -> Vec<String> {
+    let mut problems = Vec::new();
+    for conductor in &mut conductors {
+        if conductor.is_running() {
+            match tokio::time::timeout(wait, conductor.try_shutdown()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => problems.push(format!("conductor shutdown failed: {error}")),
+                Err(_) => problems.push(format!("conductor still running after {wait:?}")),
+            }
+        }
+    }
+    problems
+}
+
+struct Remains {
+    conductors: SweetConductorBatch,
+    _directory: tempfile::TempDir,
+}
+
+/// A [`Network`]'s conductors. Taken only when the network stops.
+pub struct Conductors(Option<SweetConductorBatch>);
+
+impl Deref for Conductors {
+    type Target = SweetConductorBatch;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("network has stopped")
+    }
+}
+
+impl DerefMut for Conductors {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("network has stopped")
+    }
 }
 
 /// `count` agents on `count` separate conductors, with published encryption keys.
 pub struct Network {
     /// Conductors, owned here so that a test can shut one down.
-    pub conductors: SweetConductorBatch,
+    pub conductors: Conductors,
     /// One agent per conductor.
     pub agents: Vec<Agent>,
-    /// Holds every agent's store directory.
-    pub directory: tempfile::TempDir,
+    directory: Option<tempfile::TempDir>,
+}
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        // `SweetConductor`'s own `Drop` only spawns a shutdown that nothing awaits.
+        if let (Some(conductors), Some(directory)) =
+            (self.conductors.0.take(), self.directory.take())
+        {
+            self.agents.clear();
+            lock(&LEFT_RUNNING).push(Remains {
+                conductors,
+                _directory: directory,
+            });
+        }
+    }
 }
 
 impl Network {
@@ -211,30 +299,32 @@ impl Network {
             });
         }
         let network = Self {
-            conductors,
+            conductors: Conductors(Some(conductors)),
             agents,
-            directory,
+            directory: Some(directory),
         };
         network.settle().await;
         network
     }
 
-    /// Stops every conductor and waits until their databases are closed.
-    ///
-    /// `SweetConductor`'s `Drop` only spawns a shutdown on the test's runtime,
-    /// which is dropped when the test returns, so without this a test leaves its
-    /// conductors running until the process exits. Every test ends here, so that
-    /// a process has no conductor threads left when its exit handlers run.
-    pub async fn shutdown(self) {
-        let Self {
-            conductors,
-            agents,
-            directory,
-        } = self;
+    /// Takes charge of conductors a test set up itself, so that they stop with it.
+    pub fn adopt(conductors: SweetConductorBatch) -> Self {
+        Self {
+            conductors: Conductors(Some(conductors)),
+            agents: Vec::new(),
+            directory: Some(tempfile::tempdir().unwrap()),
+        }
+    }
+
+    /// Stops every conductor, waiting for each. [`with_conductors`] then finishes
+    /// the job, because Holochain's shutdown does not release a conductor. Anything
+    /// else holding a cell or handle must be dropped first.
+    pub async fn shutdown(mut self) {
         // Nodes and cells hold conductor handles and database connections.
-        drop(agents);
-        shutdown_conductors(conductors.into_inner()).await;
-        drop(directory);
+        self.agents.clear();
+        let conductors = self.conductors.0.take().expect("network has stopped");
+        let problems = stop_conductors(conductors.into_inner(), STOP_WAIT).await;
+        assert!(problems.is_empty(), "incomplete shutdown: {problems:?}");
     }
 
     /// Waits for every listed agent's DHT view to converge.

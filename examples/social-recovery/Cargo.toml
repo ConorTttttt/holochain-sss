@@ -9,4 +9,3 @@ publish.workspace = true
 [dependencies]
 sss-integration = { path = "../../tests" }
 sss-holochain = { path = "../../adapters/holochain" }
-tokio = { workspace = true }

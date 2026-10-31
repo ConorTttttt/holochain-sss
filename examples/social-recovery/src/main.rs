@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use sss_holochain::sss_native::engine::Event;
 use sss_holochain::sss_native::{generate_key, vault};
-use sss_integration::Network;
+use sss_integration::{with_conductors, Network};
 
 const WAIT: Duration = Duration::from_secs(60);
 const REQUEST_TTL_MS: u64 = 60 * 60 * 1000;
@@ -57,16 +57,18 @@ fn parse_options() -> Result<Options, String> {
     Ok(options)
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> ExitCode {
-    let options = match parse_options() {
-        Ok(options) => options,
+fn main() -> ExitCode {
+    match parse_options() {
+        Ok(options) => with_conductors(run(options)),
         Err(message) => {
             eprintln!("{message}");
             eprintln!("usage: social-recovery [--guardians N] [--threshold T] [--offline K]");
-            return ExitCode::from(2);
+            ExitCode::from(2)
         }
-    };
+    }
+}
+
+async fn run(options: Options) -> ExitCode {
     let Options {
         guardians: count,
         threshold,
@@ -188,14 +190,14 @@ async fn main() -> ExitCode {
             })
             .await
             .unwrap();
-        return match net.agents[0].node.complete_recovery(&request_id) {
-            Err(error) => {
-                println!("Recovery refused: {error}");
-                println!("This is the scheme working as designed.");
-                ExitCode::FAILURE
-            }
+        let refusal = match net.agents[0].node.complete_recovery(&request_id) {
+            Err(error) => error,
             Ok(_) => panic!("recovery completed below the threshold"),
         };
+        println!("Recovery refused: {refusal}");
+        println!("This is the scheme working as designed.");
+        net.shutdown().await;
+        return ExitCode::FAILURE;
     }
 
     net.agents[0]
@@ -210,5 +212,6 @@ async fn main() -> ExitCode {
 
     let opened = vault::decrypt(&recovered, &sealed_vault).unwrap();
     println!("Vault decrypted: {:?}", String::from_utf8_lossy(&opened));
+    net.shutdown().await;
     ExitCode::SUCCESS
 }

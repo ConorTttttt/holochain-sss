@@ -10,6 +10,7 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+futures = "0.3"
 holochain = { workspace = true }
 holochain_serialized_bytes = { workspace = true }
 sss-holochain = { path = "../adapters/holochain" }
