@@ -162,7 +162,10 @@ the secret too, because `threshold` old shares still reconstruct the old key.
 
 `send_sealed` makes a `call_remote` to the recipient's `receive_sealed`. Both agents
 must be online for that moment, and the sender's outbox retries until the message
-expires. Holochain offers no store-and-forward for remote calls. Publishing
+expires. `receive_sealed` checks for duplicates and quotas and then writes under
+strict ordering, so concurrent deliveries cannot pass those checks together. One
+that loses the race stores nothing, and `send_sealed` repeats the whole call, up to
+8 times, before leaving the packet to the outbox. Holochain offers no store-and-forward for remote calls. Publishing
 ciphertext to the DHT would provide it, at the cost of exposing ciphertext and
 metadata permanently. This release keeps it off the DHT. See `ROADMAP.md`.
 
@@ -183,7 +186,7 @@ on to v0.4.0 work.
 | `mpc-security::sealed` | **Same primitive, new code** | `seal` requires a FROST `Ceremony` and `ChannelHeader`, and is capped at 3 KiB. The `crypto_box` construction, and binding context inside the ciphertext, are kept. |
 | `mpc-runtime` store | **Same rules, new schema** | Linked to `mpc-core`, with write-once rows. WAL, `synchronous=FULL`, `BEGIN IMMEDIATE`, the AAD pattern and master-key injection are kept. Shares here are replaced by epoch. |
 | `apply_received` replay ledger | **Adapted** | The same slot-plus-digest design, keyed by plan, sender, recipient, kind and sequence. |
-| Private inbox with relaxed chain top | **Adapted** | The same `receive` pattern and rationale. |
+| Private inbox | **Adapted** | The same `receive` pattern, but with a strict chain top: relaxed ordering let concurrent deliveries pass the duplicate and quota checks together. |
 | `validate_grant_revocation` | **Reused in substance** | Its treatment of both revocation ops was hard won, and applies unchanged. |
 | Author-signed key bindings, pinned by action | **Reused as a concept** | Simplified: bindings are per agent, not per session. |
 | Provenance-based authentication | **Reused as a concept** | `call_info().provenance` as the identity root. |

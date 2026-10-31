@@ -5,6 +5,7 @@
 //! between conductors, and publish only to the DHT. Native secrets stay in this
 //! test process, which in a deployment would be one sidecar per agent.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
@@ -133,6 +134,21 @@ pub fn database_threads() -> usize {
         .count()
 }
 
+/// The database files this process has open, for a report of what was left.
+fn open_databases() -> Vec<String> {
+    let Ok(descriptors) = std::fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = descriptors
+        .flatten()
+        .filter_map(|descriptor| std::fs::read_link(descriptor.path()).ok())
+        .map(|target| target.display().to_string())
+        .filter(|target| target.contains("/databases/") || target.contains("sqlite"))
+        .collect();
+    names.sort();
+    names
+}
+
 /// Waits for this process's database workers to finish. Returns how many did not.
 ///
 /// A worker closes its SQLite connection on its own thread, and SQLCipher releases
@@ -181,7 +197,10 @@ pub fn with_conductors_within<T>(wait: Duration, work: impl Future<Output = T>) 
         // a connection has been idle for 30 seconds. So the runtime must outlive it.
         let unfinished = wait_for_database_workers(wait).await;
         if unfinished > 0 {
-            problems.push(format!("{unfinished} database workers did not finish"));
+            problems.push(format!(
+                "{unfinished} database workers did not finish, holding {:?}",
+                open_databases()
+            ));
         }
         (outcome, problems)
     });
@@ -209,11 +228,50 @@ async fn stop_conductors(mut conductors: Vec<SweetConductor>, wait: Duration) ->
     let mut problems = Vec::new();
     for conductor in &mut conductors {
         if conductor.is_running() {
-            match tokio::time::timeout(wait, conductor.try_shutdown()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => problems.push(format!("conductor shutdown failed: {error}")),
-                Err(_) => problems.push(format!("conductor still running after {wait:?}")),
-            }
+            problems.extend(stop_conductor(conductor, wait).await);
+        }
+    }
+    problems
+}
+
+/// Stops a running conductor. Returns what went wrong.
+///
+/// A conductor's shutdown leaves its Kitsune instance running, and that keeps using
+/// the databases, so pool maintenance may never find those connections idle. So
+/// its spaces are removed here. The peer metadata store is the one pool Holochain
+/// exposes, so it is also closed, which refuses any new connection.
+async fn stop_conductor(conductor: &mut SweetConductor, wait: Duration) -> Vec<String> {
+    let mut problems = Vec::new();
+    let network = conductor.holochain_p2p().clone();
+    let spaces = conductor.get_spaces();
+    let dnas: HashSet<_> = conductor
+        .running_cell_ids()
+        .iter()
+        .map(|cell| cell.dna_hash().clone())
+        .collect();
+    let stores: Vec<_> = dnas
+        .iter()
+        .filter_map(|dna| spaces.peer_meta_store(dna).ok())
+        .collect();
+    match tokio::time::timeout(wait, conductor.try_shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => problems.push(format!("conductor shutdown failed: {error}")),
+        Err(_) => problems.push(format!("conductor still running after {wait:?}")),
+    }
+    let kitsune = network.test_kitsune();
+    for space in kitsune.list_spaces() {
+        match tokio::time::timeout(wait, kitsune.remove_space(space)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => problems.push(format!("network space not removed: {error}")),
+            Err(_) => problems.push(format!("network space still there after {wait:?}")),
+        }
+    }
+    for store in stores {
+        if tokio::time::timeout(wait, store.raw_db_read().pool().close())
+            .await
+            .is_err()
+        {
+            problems.push(format!("peer metadata store still open after {wait:?}"));
         }
     }
     problems
@@ -352,7 +410,8 @@ impl Network {
 
     /// Stops an agent's conductor for good, leaving its store on disk.
     pub async fn take_offline(&mut self, index: usize) {
-        self.conductors[index].shutdown().await;
+        let problems = stop_conductor(&mut self.conductors[index], STOP_WAIT).await;
+        assert!(problems.is_empty(), "incomplete shutdown: {problems:?}");
     }
 
     /// Starts a conductor stopped by [`Network::take_offline`], and reopens its
@@ -379,7 +438,7 @@ impl Network {
     /// Shuts an agent's conductor down, starts it again on the same database,
     /// and reopens the agent's native store: a full restart of one participant.
     pub async fn restart(&mut self, index: usize) {
-        self.conductors[index].shutdown().await;
+        self.take_offline(index).await;
         self.bring_online(index).await;
     }
 

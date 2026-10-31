@@ -22,6 +22,21 @@ valuable with it.** Open blockers are in `docs/SECURITY.md`.
 Format versions: share 1, plan 1, packet 1, protocol 1. These are independent of the
 package version.
 
+### Fixed
+
+- A valid message could be lost for good if a local failure, such as a full outbox,
+  stopped it being applied. `poll` advanced past it. Inbox progress now never passes
+  an unfinished message. See `docs/API.md`.
+- Concurrent deliveries could pass the inbox's duplicate and quota checks together.
+  The write is now strict and `send_sealed` retries it. **Mixed versions:** the DNA
+  hash is unchanged, so this coordinator shares a network with the previous one.
+- `PollReport.unsent` counted failed attempts. It now counts what is left in the outbox.
+
+### Added
+
+- `Error::OutboxFull`, `Disposition`, and `PollReport`'s `abandoned` and `stalled`.
+- `Engine::{begin_inbox, process_inbox, finish_inbox, set_outbox_limit}`.
+
 ### Changed since the initial commit
 
 - **Breaking:** `DevKeyFile` now requires the `insecure-dev-keyfile` feature, is

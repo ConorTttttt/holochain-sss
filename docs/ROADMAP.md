@@ -134,7 +134,7 @@ and `holochain` 0.7.1, `hdk` 0.7.1, `hdi` 0.8.1. Only documentation changed afte
 | Conductor suite, apostrophe path | Same, Rust 1.99, `hc` 0.7.0, outside Nix | 16 passed, 0 failed |
 | Demo, 5 guardians, 2 offline | `scripts/demo.sh --check` | Vault decrypted, exit 0. Also from the apostrophe path |
 | Demo, 5 guardians, 3 offline | `scripts/demo.sh --check` | `Recovery refused: 2 valid shares supplied, 3 required`, exit 1. Also from the apostrophe path |
-| Mutation check | `scripts/mutation-check.sh` | Baseline passes, 50 of 50 killed, native layer only |
+| Mutation check | `scripts/mutation-check.sh` | Baseline passes, 50 of 50 killed, native layer only (at `8045d10`) |
 | Advisories | `scripts/check-advisories.sh` | 30 findings, 0 unreviewed. See `ADVISORIES.md` |
 
 **One crash remains unexplained.** In one of 192 test processes on this tree, in a
@@ -186,6 +186,37 @@ at 9 ms, and in two runs the first request after the restart never reached the o
 failed at Holochain's 60 second network timeout and the retry delivered in about 0.1
 seconds. The wait now allows that one retry, 150 seconds, and `PollReport` records every
 delivery attempt: 48 of 48 passed at 8 jobs. Why the request is lost is unknown.
+
+**Independent review, branch `fix/codex-review-rc1`.** The cause of the abort is still
+unknown. These changes do not bear on it beyond the teardown work below.
+
+- Inbox loss, fixed. A local failure could advance the cursor past a valid message.
+- Inbox limits, fixed. With relaxed ordering restored, eight concurrent copies of one
+  packet were all stored, and the conductor test fails. With strict ordering, one is.
+- Shutdown now means every SQLite worker thread has ended, and it happens on panics.
+  Holochain 0.7.1 does not release a stopped conductor: `start_scheduler` holds it in a
+  task that `shutdown` never stops (`conductor.rs:2741`), and `register_handler`
+  stores it inside `holochain_p2p`, which it owns (`builder.rs:289`, `actor.rs:288`),
+  a reference cycle. Its Kitsune instance also keeps running and using the databases.
+  The harness removes Kitsune's spaces and closes the peer metadata pool, the only one
+  exposed. The smallest upstream fix would abort the scheduler, clear the handler,
+  stop Kitsune, and close the pools in `Conductor::shutdown`. No dependency is patched.
+- **Open:** at 8 jobs, restart-test failures from an unfinished worker went from 9 of 72
+  runs to 1 of 32, one worker on the `dht` database. The barrier reports this as a
+  failure, and it is not understood. It stays strict rather than hide it.
+- Lost request, **not explained**. The transport's `ConnectionResolution::Closed` branch
+  returns success without sending, and could cause this, but was not the cause here.
+  With instrumented copies of `kitsune2_transport_iroh` and `holochain_p2p`, 48 runs at
+  8 jobs lost 3 requests. The branch was taken 0 times in 57,219 sends. Each lost frame
+  reported a successful write 75 to 224 ms after the send, and the receiver's
+  `holochain_p2p` never saw it. Where it went is unknown; a stream write only reaches a
+  local buffer, so a connection replaced just afterwards is one possibility, untested.
+  Separately, 77 `send_validation_receipts` requests timed out in the same runs. The
+  outbox retry remains the recovery, and the branch was left alone.
+- `CONTEXT_MAP` in `real_ribosome.rs` is inserted into before steps that can return
+  early, and a call cancelled at runtime shutdown skips the removal. An entry would hold
+  a workspace, and through it a database pool, for ever. Not observed, and not shown to
+  be related to the `dht` worker. A drop guard would fix it. Not patched.
 
 Native tests are simulations and unit tests. Only the conductor tests and demos ran
 real conductors, each agent on its own, within one process on one machine. No test

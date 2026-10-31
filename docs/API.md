@@ -161,16 +161,30 @@ let key = node.complete_recovery(&request_id)?; // Zeroizing<Vec<u8>>
 ### Everyone
 
 `poll()` sends queued packets, handles the inbox, and returns a `PollReport`:
-`events`, `rejected` messages with reasons, `deferred` messages awaiting a key
-binding, counts of packets `sent` and `unsent`, and `deliveries`, recording how long
-each attempt took and why it failed.
+`events`, `rejected` messages with reasons, the number of `deferred` messages,
+`abandoned` messages, `stalled` if the inbox could not be finished, the number of
+packets `sent`, the number left `unsent` in the outbox when the poll ended, and
+`deliveries`, recording how long each attempt took and why it failed. A packet that
+fails twice in a poll is two `deliveries` and one `unsent`.
 
 Delivery is sequential, and a request lost in transit fails only at the network
 timeout (`request_timeout_s`, 60 seconds by default), so one `poll` can take that
 long. The packet stays in the encrypted outbox and the next `poll` retries it.
 
-A message that fails validation is reported and skipped, never retried. A message
-whose sender's binding has not reached this agent is deferred.
+A sender forgets a packet once the recipient's conductor has stored it, so `poll`
+finishes with a message only when that is safe:
+
+| What happened | Treatment | Reported as |
+|---|---|---|
+| The message is invalid: authentication, sender binding, plan, epoch, format or authorization | Finished, never retried | `rejected` |
+| This node failed: storage, a full outbox, unreadable local state | The poll stops there and resumes from that message next time, because a later message might depend on it | `stalled` |
+| The sender's key binding has not arrived | Held and retried, while later messages proceed | `deferred` |
+| It refers to a plan or state that a held message may create | Held with that message. Rejected if none is held | `deferred` or `rejected` |
+| Held for 7 days and 64 polls, whichever is later | Given up, so that no agent can keep messages here for ever by sealing them under a key it never publishes | `abandoned` |
+
+`stalled` needs attention if it persists. A full outbox clears as packets are
+delivered or expire. Retried messages are safe to repeat: a message's effects and
+its slot in the replay ledger commit together, so a share is stored once.
 
 ### `NodeError`
 
@@ -205,8 +219,23 @@ for outbound in engine.pending_outbound(now_ms)? {
     my_transport.send(&outbound.recipient, &outbound.packet)?;
     engine.mark_delivered(outbound.id)?;
 }
-let event = engine.handle_inbound(Inbound { sender, packet, sender_binding }, now_ms)?;
+let mut pass = engine.begin_inbox()?;
+for (position, inbound) in my_inbox_after(pass.cursor()) {
+    if pass.is_settled(position) {
+        continue;
+    }
+    match engine.process_inbox(&mut pass, position, inbound, now_ms)? {
+        InboxOutcome::Stopped(error) => break,
+        outcome => report(outcome),
+    }
+}
+engine.finish_inbox(pass)?;
 ```
+
+`process_inbox` applies the policy under `poll()` above. `position` must rise with
+each message. `handle_inbound` handles one message and leaves its failures to you.
+`Error::disposition` classifies them. Do not skip a message on any error but
+`Disposition::Reject`: the sender has already let go of it.
 
 `sender` must come from an authenticated source, and `sender_binding` from a
 record that `sender` signed. `Engine` has no other way to tell who it talks to.

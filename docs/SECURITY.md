@@ -166,7 +166,9 @@ rotate whatever it protects if recovery was illegitimate.
 before the first invitation, and there is no channel to do that over. The exposure
 is limited: any agent can make a guardian store up to 512 packets of up to 64 KiB
 on its chain, up to 16,384 in total. The cost of that write is the remaining risk;
-quota checks scan the chain, and a full inbox blocks legitimate delivery. Enforcing
+quota checks scan the chain, and a full inbox blocks legitimate delivery. The quotas
+count every message ever received, since a chain entry cannot be removed, so a
+long-lived sender eventually reaches its 512. Enforcing
 per-sender quotas at the transport, or pre-authorizing senders, is follow-up work.
 Tested in `the_inbound_grant_exposes_only_receive_sealed`.
 
@@ -265,11 +267,12 @@ issue, so treat this as open.
 
 ## Test coverage of these claims
 
-`scripts/mutation-check.sh` disables 50 individual checks in `sss-core` and
-`sss-native`, one at a time, and confirms a test fails each time. An early run left
-nine alive, which is how several of the tests named above came to exist. It covers
-the native layer only. Checks in the zomes and in `SssNode` are exercised by the
-conductor tests but have not been mutation tested. Passing tests are not a proof of
+`scripts/mutation-check.sh` disables 58 individual checks in `sss-core`,
+`sss-native` and `SssNode`'s report, one at a time, and confirms a test fails each
+time. An early run left
+nine alive, which is how several of the tests named above came to exist. Checks in
+the zomes and the rest of `SssNode` are exercised by the conductor tests but have
+not been mutation tested, apart from the single manual run noted in `ROADMAP.md`. Passing tests are not a proof of
 security.
 
 ## Reporting
