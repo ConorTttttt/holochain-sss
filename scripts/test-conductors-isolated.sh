@@ -14,7 +14,7 @@ source scripts/env.sh
 
 # Raising this is part of adding a test. It stops a suite that lost tests, or
 # never listed any, from reporting success.
-expected_tests=20
+expected_tests=22
 
 export SSS_RESULTS_DIR="${SSS_RESULTS_DIR:-$SSS_NATIVE_TARGET/conductor-results}"
 export SSS_TEST_TIMEOUT="${SSS_TEST_TIMEOUT:-1200}"

@@ -22,6 +22,13 @@ const MAX_INBOX_PER_SENDER: usize = 512;
 /// Largest inbox, across all senders.
 const MAX_INBOX: usize = 16_384;
 const INBOX_GRANT_TAG: &str = "sss-inbox";
+/// How many times one `send_sealed` offers a packet to a recipient whose chain
+/// keeps moving. Each conflict means another delivery succeeded, so this many
+/// senders can arrive together. Beyond that the sender's outbox tries again later.
+const MAX_DELIVERY_ATTEMPTS: usize = 8;
+/// How a recipient's `HeadMoved` reads by the time it reaches the sender. If this
+/// wording ever changes the only loss is a slower retry, through the outbox.
+const HEAD_MOVED: &str = "SourceChainError(HeadMoved(";
 
 fn guest(message: impl Into<String>) -> WasmError {
     wasm_error!(WasmErrorInner::Guest(message.into()))
@@ -303,28 +310,36 @@ pub fn send_sealed(input: SendSealedInput) -> ExternResult<DeliveryStatus> {
     if !input.packet.structurally_valid() {
         return Err(guest("Refusing to send a structurally invalid packet"));
     }
-    let response = call_remote(
-        agent_pub_key(&input.recipient)?,
-        zome_info()?.name,
-        "receive_sealed".into(),
-        None,
-        input.packet,
-    )?;
-    match response {
-        ZomeCallResponse::Ok(io) => io.decode().map_err(|error| guest(error.to_string())),
-        // Avoid `Debug` on the whole response: some variants can carry a cap secret.
-        ZomeCallResponse::Unauthorized(..) => Err(guest("Delivery refused: capability rejected")),
-        ZomeCallResponse::AuthenticationFailed(..) => {
-            Err(guest("Delivery refused: call signature not authenticated"))
-        }
-        ZomeCallResponse::NetworkError(error) => Err(guest(format!(
-            "Delivery failed: {}",
-            error.chars().take(300).collect::<String>()
-        ))),
-        ZomeCallResponse::CountersigningSession(_) => {
-            Err(guest("Delivery failed: countersigning session in progress"))
-        }
+    let recipient = agent_pub_key(&input.recipient)?;
+    for _ in 0..MAX_DELIVERY_ATTEMPTS {
+        let response = call_remote(
+            recipient.clone(),
+            zome_info()?.name,
+            "receive_sealed".into(),
+            None,
+            input.packet.clone(),
+        )?;
+        return match response {
+            ZomeCallResponse::Ok(io) => io.decode().map_err(|error| guest(error.to_string())),
+            // Nothing was stored. See `receive_sealed`.
+            ZomeCallResponse::NetworkError(error) if error.contains(HEAD_MOVED) => continue,
+            // Avoid `Debug` on the whole response: some variants can carry a cap secret.
+            ZomeCallResponse::Unauthorized(..) => {
+                Err(guest("Delivery refused: capability rejected"))
+            }
+            ZomeCallResponse::AuthenticationFailed(..) => {
+                Err(guest("Delivery refused: call signature not authenticated"))
+            }
+            ZomeCallResponse::NetworkError(error) => Err(guest(format!(
+                "Delivery failed: {}",
+                error.chars().take(300).collect::<String>()
+            ))),
+            ZomeCallResponse::CountersigningSession(_) => {
+                Err(guest("Delivery failed: countersigning session in progress"))
+            }
+        };
     }
+    Err(guest("Delivery failed: the recipient's chain kept moving"))
 }
 
 /// Stores a sealed packet from a remote agent on this agent's private chain.
@@ -354,9 +369,12 @@ pub fn receive_sealed(packet: SealedPacket) -> ExternResult<DeliveryStatus> {
     if from_sender >= MAX_INBOX_PER_SENDER {
         return Err(guest("Sender has reached its inbox quota"));
     }
-    // Relaxed ordering: guardians answer concurrently, and with strict ordering
-    // all but one delivery would fail on a moved chain head. An inbox entry's
-    // validity does not depend on its chain position.
+    // Strict ordering: the checks above read the chain as it stood when this call
+    // began, and the write commits only if the chain has not moved since, so two
+    // calls cannot both pass on the same state. Relaxed ordering would rebase the
+    // write onto a chain these checks never saw. The loser stores nothing and its
+    // conductor returns `HeadMoved`, too late to retry here: same-cell calls share
+    // this call's workspace, so `send_sealed` repeats the whole call instead.
     let entry = EntryTypes::InboxMessage(InboxMessage { sender, packet });
     let ScopedEntryDefIndex {
         zome_index,
@@ -366,7 +384,7 @@ pub fn receive_sealed(packet: SealedPacket) -> ExternResult<DeliveryStatus> {
         EntryDefLocation::app(zome_index, zome_type),
         EntryVisibility::from(&entry),
         entry.try_into()?,
-        ChainTopOrdering::Relaxed,
+        ChainTopOrdering::Strict,
     ))?;
     Ok(DeliveryStatus::Stored)
 }
