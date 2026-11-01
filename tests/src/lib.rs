@@ -106,7 +106,7 @@ impl Agent {
             combined.events.extend(report.events);
             combined.rejected.extend(report.rejected);
             combined.deferred = report.deferred;
-            combined.abandoned.extend(report.abandoned);
+            combined.overflowed.extend(report.overflowed);
             combined.stalled = report.stalled;
             combined.sent += report.sent;
             combined.unsent = report.unsent;

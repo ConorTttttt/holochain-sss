@@ -928,7 +928,7 @@ fn a_stale_invitation_is_refused_after_the_epoch_has_advanced() {
 }
 
 #[test]
-fn a_delivered_share_requires_prior_acceptance() {
+fn a_malformed_share_is_refused_whatever_the_guardian_has_decided() {
     let mut net = Net::new(3);
     let options = net.options(2);
     let plan = net.nodes[0].engine.create_recovery_plan(options).unwrap();
@@ -949,7 +949,7 @@ fn a_delivered_share_requires_prior_acceptance() {
     );
     assert!(matches!(
         net.deliver(&target, &owner, packet),
-        Err(Error::WrongState(_))
+        Err(Error::Protocol(_))
     ));
 }
 

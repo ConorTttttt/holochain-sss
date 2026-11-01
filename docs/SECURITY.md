@@ -159,6 +159,18 @@ Guardians should confirm out of band, by voice or in person, before approving. T
 protocol cannot do this for them. Once reconstructed, a key cannot be un-recovered:
 rotate whatever it protects if recovery was illegitimate.
 
+## Quarantine
+
+A message that may become valid is kept, encrypted, until it does, so a sender can make
+a node store what it sends. Any agent can seal a message under a key it never publishes,
+and that message waits for ever by design, because it looks exactly like a slow DHT.
+That is bounded rather than prevented: 64 messages per sender, 1024 in all, and a
+schedule that settles at one try an hour. Sybil identities can fill the total. Valid
+messages then stay unread on the chain, are reported as `overflowed`, and block
+neither later messages nor one another, but they do not take effect until an operator
+discards what is filling quarantine. Each overflowing message makes the cursor stay
+behind it, so polls reread that stretch of the inbox, which the inbox quotas bound.
+
 ## Inbox grant
 
 `init` creates an **unrestricted** capability for exactly one function,

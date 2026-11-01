@@ -10,9 +10,9 @@ use sss_holochain::sss_native::protocol::api::{
 use sss_holochain::sss_native::protocol::{
     AgentId, MessageContext, MessageKind, SealedPacket, PROTOCOL_VERSION,
 };
-use sss_holochain::sss_native::{generate_key, Error};
+use sss_holochain::sss_native::{generate_key, Error, Wait};
 use sss_holochain::PollReport;
-use sss_integration::{with_conductors, Network, WAIT};
+use sss_integration::{with_conductors, Network, RETRIED_DELIVERY_WAIT, WAIT};
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
 /// From the coordinator zome.
@@ -262,4 +262,111 @@ fn a_share_meeting_a_full_outbox_is_stored_once_room_appears() {
 
         net.shutdown().await;
     });
+}
+
+/// Owner 0, requester 1, guardians 2 and 3. The owner's shares are queued but not
+/// sent until the requester's request has reached the guardians, so on each chain
+/// the request really does come first.
+async fn request_before_shares(restarting: bool) {
+    let mut net = Network::start(4, "sss-order").await;
+    let secret = generate_key();
+    let guardians = net.ids(2..4);
+    let requester = net.agents[1].agent_id.clone();
+    let plan = net.agents[0]
+        .node
+        .create_recovery_plan(&guardians, 2, None, Some(vec![requester]))
+        .await
+        .unwrap();
+    net.agents[0].node.invite_guardians(plan).await.unwrap();
+    for index in 2..4 {
+        net.agents[index]
+            .poll_until(WAIT, |report, _| !report.events.is_empty())
+            .await
+            .unwrap();
+        net.agents[index]
+            .node
+            .accept_guardian_role(plan)
+            .await
+            .unwrap();
+    }
+    net.agents[0]
+        .poll_until(WAIT, |_, node| {
+            node.get_recovery_plan_status(plan).unwrap().accepted.len() == 2
+        })
+        .await
+        .unwrap();
+
+    // Distributed and committed, but nothing sent: the packets stay in the outbox.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    net.agents[0]
+        .node
+        .engine()
+        .distribute_shares(plan, secret.as_slice(), now)
+        .unwrap();
+    net.agents[0].node.commit_plan(plan).await.unwrap();
+    let (manifest, sealed) = net.agents[0].node.engine().export_plan(plan).unwrap();
+    net.settle().await;
+    let owner = net.agents[0].agent_id.clone();
+    net.agents[1]
+        .node
+        .import_plan(&owner, &manifest, &sealed)
+        .await
+        .unwrap();
+    let request = net.agents[1]
+        .node
+        .request_recovery(plan.plan_id, HOUR_MS)
+        .await
+        .unwrap();
+
+    for index in 2..4 {
+        let report = net.agents[index]
+            .poll_until(WAIT, |report, _| report.deferred == 1)
+            .await
+            .unwrap();
+        assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+        let held = net.agents[index].node.quarantine().unwrap();
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].1.wait, Wait::Share, "{held:?}");
+        assert!(net.agents[index]
+            .node
+            .pending_approvals()
+            .unwrap()
+            .is_empty());
+    }
+    if restarting {
+        net.restart(2).await;
+    }
+
+    // Now the shares go, and arrive after the request on each chain.
+    net.agents[0].node.poll().await.unwrap();
+    if restarting {
+        net.restart(2).await;
+    }
+    net.approve(&[2, 3], request).await;
+    if restarting {
+        net.restart(2).await;
+    }
+
+    net.agents[1]
+        .poll_until(RETRIED_DELIVERY_WAIT, |_, node| {
+            node.get_recovery_status(&request).unwrap().ready()
+        })
+        .await
+        .unwrap();
+    let recovered = net.agents[1].node.complete_recovery(&request).unwrap();
+    assert_eq!(recovered.as_slice(), secret.as_slice());
+    net.shutdown().await;
+}
+
+#[test]
+fn a_recovery_request_ahead_of_the_shares_is_answered_once_they_arrive() {
+    with_conductors(request_before_shares(false));
+}
+
+#[test]
+fn a_recovery_request_ahead_of_the_shares_survives_restarts() {
+    with_conductors(request_before_shares(true));
 }

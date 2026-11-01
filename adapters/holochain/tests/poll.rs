@@ -22,6 +22,13 @@ use sss_holochain::{CallError, PollReport, SssNode, ZomeCaller};
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
 #[derive(Default)]
 struct World {
     inboxes: BTreeMap<AgentId, Vec<InboxItem>>,
@@ -33,6 +40,8 @@ struct World {
     failing_deliveries: usize,
     /// This many inbox reads fail.
     failing_reads: usize,
+    /// Reads of `get_encryption_keys`.
+    key_lookups: usize,
     actions: u8,
     sequence: u32,
 }
@@ -57,6 +66,7 @@ impl Host {
         match function {
             "whoami" => Ok(to_value(&self.agent).unwrap()),
             "get_encryption_keys" => {
+                world.key_lookups += 1;
                 let agent: AgentId = from_value(input).unwrap();
                 Ok(to_value(world.bindings.get(&agent).cloned().unwrap_or_default()).unwrap())
             }
@@ -150,7 +160,8 @@ impl ZomeCaller for Host {
 struct Scene {
     world: Rc<RefCell<World>>,
     nodes: Vec<SssNode<Host>>,
-    _directory: tempfile::TempDir,
+    masters: Vec<[u8; 32]>,
+    directory: tempfile::TempDir,
 }
 
 impl Scene {
@@ -159,9 +170,12 @@ impl Scene {
         let directory = tempfile::tempdir().unwrap();
         let world = Rc::new(RefCell::new(World::default()));
         let mut nodes = Vec::new();
+        let mut masters = Vec::new();
         for byte in 0..=guardians {
             let path = directory.path().join(format!("{byte}.sqlite"));
-            let key = MasterKey::from_bytes(*generate_key()).unwrap();
+            let master = *generate_key();
+            masters.push(master);
+            let key = MasterKey::from_bytes(master).unwrap();
             let host = Host {
                 agent: AgentId::new([byte + 1; ID_LEN]),
                 world: world.clone(),
@@ -174,8 +188,21 @@ impl Scene {
         Self {
             world,
             nodes,
-            _directory: directory,
+            masters,
+            directory,
         }
+    }
+
+    /// Reopens a node on its store, with nothing carried over in memory.
+    async fn restart(&mut self, index: usize) {
+        let path = self.directory.path().join(format!("{index}.sqlite"));
+        let host = Host {
+            agent: AgentId::new([index as u8 + 1; ID_LEN]),
+            world: self.world.clone(),
+        };
+        let key = MasterKey::from_bytes(self.masters[index]).unwrap();
+        let store = SecureStore::open(&path, key).unwrap();
+        self.nodes[index] = SssNode::open(host, store).await.unwrap();
     }
 
     fn guardians(&self) -> Vec<AgentId> {
@@ -369,4 +396,166 @@ async fn a_transient_error_clears_on_a_later_poll() {
     scene.world.borrow_mut().down.clear();
     let report = scene.nodes[0].poll().await.unwrap();
     assert_eq!((report.sent, report.unsent), (2, 0), "{report:?}");
+}
+
+const DAY_MS: u64 = 24 * HOUR_MS;
+
+/// Takes an agent's bindings off the DHT, returning them.
+fn hide_bindings(scene: &Scene, index: usize) -> Vec<KeyBindingRecord> {
+    let agent = AgentId::new([index as u8 + 1; ID_LEN]);
+    scene
+        .world
+        .borrow_mut()
+        .bindings
+        .remove(&agent)
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_share_whose_sender_key_stays_missing_for_a_week_is_not_lost() {
+    let mut scene = Scene::new(3).await;
+    let secret = generate_key().to_vec();
+    let plan = scene.enrol_to_delivery(2, &secret).await;
+    // Delivered, so the owner has forgotten it, and a new process has no cached key.
+    scene.restart(1).await;
+    let bindings = hide_bindings(&scene, 0);
+    let start = now();
+
+    let first = scene.nodes[1].poll_at(start).await.unwrap();
+    assert_eq!(first.deferred, 1, "{first:?}");
+    assert_eq!(shares_stored(&first), 0);
+
+    let mut time = start;
+    while time < start + 8 * DAY_MS {
+        time += HOUR_MS;
+        let report = scene.nodes[1].poll_at(time).await.unwrap();
+        assert_eq!(report.deferred, 1, "{report:?}");
+        assert!(report.rejected.is_empty());
+        assert!(report.overflowed.is_empty());
+    }
+    let held = scene.nodes[1].quarantine().unwrap();
+    assert!(held[0].1.attempts >= 64, "{:?}", held[0].1);
+
+    scene.restart(1).await;
+    let report = scene.nodes[1].poll_at(time).await.unwrap();
+    assert_eq!(report.deferred, 1);
+
+    let owner = AgentId::new([1; ID_LEN]);
+    scene.world.borrow_mut().bindings.insert(owner, bindings);
+    time += HOUR_MS;
+    let report = scene.nodes[1].poll_at(time).await.unwrap();
+    assert_eq!(shares_stored(&report), 1, "{report:?}");
+    assert_eq!(report.deferred, 0);
+
+    scene.poll_all().await;
+    scene.poll_all().await;
+    let request = scene.nodes[0]
+        .request_recovery(plan.plan_id, HOUR_MS)
+        .await
+        .unwrap();
+    for index in [1, 2] {
+        scene.nodes[index].poll().await.unwrap();
+        scene.nodes[index]
+            .approve_recovery_request(request)
+            .await
+            .unwrap();
+    }
+    scene.nodes[0].poll().await.unwrap();
+    let recovered = scene.nodes[0].complete_recovery(&request).unwrap();
+    assert_eq!(recovered.as_slice(), secret.as_slice());
+}
+
+#[tokio::test]
+async fn a_recovery_request_read_before_the_share_becomes_actionable_in_one_poll() {
+    let mut scene = Scene::new(2).await;
+    let secret = generate_key().to_vec();
+    let guardians = scene.guardians();
+    let plan = scene.nodes[0]
+        .create_recovery_plan(&guardians, 2, None, None)
+        .await
+        .unwrap();
+    scene.nodes[0].invite_guardians(plan).await.unwrap();
+    for guardian in &mut scene.nodes[1..] {
+        guardian.poll().await.unwrap();
+        guardian.accept_guardian_role(plan).await.unwrap();
+    }
+    scene.nodes[0].poll().await.unwrap();
+    scene.nodes[0]
+        .distribute_shares(plan, &secret)
+        .await
+        .unwrap();
+    let request = scene.nodes[0]
+        .request_recovery(plan.plan_id, HOUR_MS)
+        .await
+        .unwrap();
+    // The conductor stored the two messages in the order that causes trouble.
+    {
+        let mut world = scene.world.borrow_mut();
+        for guardian in &guardians {
+            let inbox = world.inboxes.get_mut(guardian).unwrap();
+            let (first, second) = (inbox[1].action_seq, inbox[2].action_seq);
+            inbox.swap(1, 2);
+            inbox[1].action_seq = first;
+            inbox[2].action_seq = second;
+        }
+    }
+    for index in [1, 2] {
+        let report = scene.nodes[index].poll().await.unwrap();
+        assert_eq!(shares_stored(&report), 1, "{report:?}");
+        assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+        assert_eq!(report.deferred, 0);
+        assert!(
+            report
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::RecoveryRequested(_))),
+            "{report:?}"
+        );
+        scene.nodes[index]
+            .approve_recovery_request(request)
+            .await
+            .unwrap();
+    }
+    scene.nodes[0].poll().await.unwrap();
+    let recovered = scene.nodes[0].complete_recovery(&request).unwrap();
+    assert_eq!(recovered.as_slice(), secret.as_slice());
+}
+
+#[tokio::test]
+async fn messages_that_do_not_fit_are_reported_and_cost_one_lookup_a_poll() {
+    let mut scene = Scene::new(2).await;
+    let owner = scene.nodes[0].agent().clone();
+    let ids = scene.guardians();
+    // Two plans: two messages from one sender, and room for one.
+    let mut plans = Vec::new();
+    for _ in 0..2 {
+        plans.push(
+            scene.nodes[0]
+                .create_recovery_plan(&ids, 2, None, None)
+                .await
+                .unwrap(),
+        );
+    }
+    hide_bindings(&scene, 0);
+    scene.restart(1).await;
+    scene.nodes[1].engine().set_quarantine_limits(8, 1);
+    for plan in plans {
+        scene.nodes[0].invite_guardians(plan).await.unwrap();
+    }
+
+    scene.world.borrow_mut().key_lookups = 0;
+    let report = scene.nodes[1].poll().await.unwrap();
+    assert_eq!(report.deferred, 1, "{report:?}");
+    assert_eq!(report.overflowed.len(), 1, "{report:?}");
+    assert_eq!(report.overflowed[0].0, owner);
+    assert_eq!(scene.world.borrow().key_lookups, 1);
+
+    // What did not fit is seen again on every poll, until an operator acts.
+    let report = scene.nodes[1].poll().await.unwrap();
+    assert_eq!(report.overflowed.len(), 1, "{report:?}");
+    let held = scene.nodes[1].quarantine().unwrap();
+    assert!(scene.nodes[1].discard_quarantined(held[0].0).unwrap());
+    let report = scene.nodes[1].poll().await.unwrap();
+    assert!(report.overflowed.is_empty(), "{report:?}");
+    assert_eq!(report.deferred, 1);
 }

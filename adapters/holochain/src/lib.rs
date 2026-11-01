@@ -15,13 +15,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{de::DeserializeOwned, Serialize};
 use sss_native::engine::{
     Engine, Event, Inbound, InboxOutcome, PendingApproval, PlanOptions, PlanRef, PlanStatus,
-    RecoveryStatus,
+    Quarantined, RecoveryStatus,
 };
 use sss_native::protocol::api::{
     DeliveryStatus, InboxItem, InboxQuery, KeyBindingRecord, PlanCommitmentRecord,
     PrivatePlanInput, PublishCommitmentInput, RegisterKeyInput, SendSealedInput,
 };
-use sss_native::protocol::{AgentId, GuardianCandidate};
+use sss_native::protocol::{AgentId, GuardianCandidate, SealedPacket};
 use sss_native::store::SecureStore;
 use sss_native::{Error, Zeroizing};
 
@@ -31,6 +31,9 @@ pub use sss_native;
 pub mod websocket;
 
 const INBOX_PAGE: u32 = 256;
+/// Bound on quarantined messages one poll tries, so that a large quarantine cannot
+/// make polls slow. What is left is still due at the next poll.
+const RETRIES_PER_POLL: usize = 64;
 
 /// Failure of a zome call. The message comes from the conductor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,11 +116,13 @@ pub struct PollReport {
     pub events: Vec<Event>,
     /// Messages refused, with the claimed sender and reason.
     pub rejected: Vec<(AgentId, Error)>,
-    /// Messages kept for a later poll: awaiting a key binding, or an earlier
-    /// message they may depend on.
+    /// Messages in quarantine when this poll finished, awaiting a key binding or
+    /// something else they depend on. See [`Engine::quarantine`].
     pub deferred: usize,
-    /// Messages kept for as long as the retention policy allows, and given up.
-    pub abandoned: Vec<(AgentId, Error)>,
+    /// Messages that belong in quarantine but do not fit, with the sender and what
+    /// they wait for. They stay on the chain, unread, and are not lost: each poll
+    /// reads them again.
+    pub overflowed: Vec<(AgentId, Error)>,
     /// Why this poll stopped reading the inbox early, if it did. The fault is this
     /// node's, such as a full outbox or a failing store. No message is lost: the
     /// next poll resumes from the same one.
@@ -128,6 +133,23 @@ pub struct PollReport {
     pub unsent: usize,
     /// Every delivery tried by this poll, for diagnosing a slow network.
     pub deliveries: Vec<DeliveryAttempt>,
+}
+
+impl PollReport {
+    /// Files one message's outcome. Returns false if the pass must end.
+    fn record(&mut self, sender: AgentId, outcome: InboxOutcome) -> bool {
+        match outcome {
+            InboxOutcome::Applied(event) => self.events.push(event),
+            InboxOutcome::Rejected(error) => self.rejected.push((sender, error)),
+            InboxOutcome::Held(_) => {}
+            InboxOutcome::Overflowed(error) => self.overflowed.push((sender, error)),
+            InboxOutcome::Stopped(error) => {
+                self.stalled = Some(error);
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// One attempt to deliver a packet.
@@ -440,6 +462,16 @@ impl<C: ZomeCaller> SssNode<C> {
         Ok(request_id)
     }
 
+    /// Every message in quarantine, for an operator to inspect.
+    pub fn quarantine(&mut self) -> Result<Vec<(u64, Quarantined)>, NodeError> {
+        Ok(self.engine.quarantine()?)
+    }
+
+    /// Discards a quarantined message for good. Call only on an operator's decision.
+    pub fn discard_quarantined(&mut self, sequence: u64) -> Result<bool, NodeError> {
+        Ok(self.engine.discard_quarantined(sequence)?)
+    }
+
     /// Requests awaiting this guardian's decision.
     pub fn pending_approvals(&mut self) -> Result<Vec<PendingApproval>, NodeError> {
         Ok(self.engine.pending_approvals(now_ms())?)
@@ -479,11 +511,17 @@ impl<C: ZomeCaller> SssNode<C> {
 
     /// Sends what is queued, then handles everything received.
     pub async fn poll(&mut self) -> Result<PollReport, NodeError> {
+        self.poll_at(now_ms()).await
+    }
+
+    /// [`SssNode::poll`], judging messages as of `now_ms`.
+    pub async fn poll_at(&mut self, now_ms: u64) -> Result<PollReport, NodeError> {
         let mut report = PollReport::default();
         report.sent += self.flush(&mut report.deliveries).await?.0;
 
         let mut pass = self.engine.begin_inbox()?;
         let mut after = pass.cursor();
+        let mut absent = BTreeSet::new();
         'inbox: loop {
             let query = InboxQuery {
                 after_seq: after as u32,
@@ -497,63 +535,88 @@ impl<C: ZomeCaller> SssNode<C> {
                 if pass.is_settled(sequence) {
                     continue;
                 }
-                // A failed lookup means the same as an absent one: the DHT cannot
-                // say yet. One unreachable peer must not stall the whole inbox,
-                // particularly just after a restart, before the network is up.
-                let sender_binding = self
-                    .binding_for(&item.sender, &item.packet.sender_key)
-                    .await
-                    .unwrap_or(None);
-                let inbound = Inbound {
-                    sender: item.sender.clone(),
-                    packet: item.packet,
-                    sender_binding,
-                };
-                match self
+                let inbound = self.inbound(item.sender, item.packet, &mut absent).await;
+                let sender = inbound.sender.clone();
+                let outcome = self
                     .engine
-                    .process_inbox(&mut pass, sequence, inbound, now_ms())?
-                {
-                    InboxOutcome::Applied(event) => report.events.push(event),
-                    InboxOutcome::Rejected(error) => report.rejected.push((item.sender, error)),
-                    InboxOutcome::Held(_) => report.deferred += 1,
-                    InboxOutcome::Abandoned(error) => report.abandoned.push((item.sender, error)),
-                    InboxOutcome::Stopped(error) => {
-                        report.stalled = Some(error);
-                        break 'inbox;
-                    }
+                    .process_inbox(&mut pass, sequence, inbound, now_ms)?;
+                if !report.record(sender, outcome) {
+                    break 'inbox;
                 }
             }
             if page_size < INBOX_PAGE as usize {
                 break;
             }
         }
+        let mut budget = if report.stalled.is_some() {
+            0
+        } else {
+            RETRIES_PER_POLL
+        };
+        'retries: while budget > 0 {
+            let due = self.engine.due_messages(&pass, now_ms, budget)?;
+            if due.is_empty() {
+                break;
+            }
+            budget -= due.len();
+            for message in due {
+                let inbound = self
+                    .inbound(message.sender, message.packet, &mut absent)
+                    .await;
+                let sender = inbound.sender.clone();
+                let outcome =
+                    self.engine
+                        .process_inbox(&mut pass, message.sequence, inbound, now_ms)?;
+                if !report.record(sender, outcome) {
+                    break 'retries;
+                }
+            }
+        }
+        report.deferred = pass.quarantined();
         self.engine.finish_inbox(pass)?;
 
         report.sent += self.flush(&mut report.deliveries).await?.0;
-        report.unsent = self.engine.pending_outbound(now_ms())?.len();
+        report.unsent = self.engine.pending_outbound(self::now_ms())?.len();
         Ok(report)
     }
 
-    async fn binding_for(
+    /// A message with whatever binding can be found for its sender. A failed lookup
+    /// means the same as an absent one: the DHT cannot say yet. One unreachable peer
+    /// must not stall the whole inbox, particularly just after a restart, before the
+    /// network is up. `absent` is the senders this poll has already asked about, so
+    /// that many messages from one sender cost one lookup.
+    async fn inbound(
         &mut self,
-        sender: &AgentId,
-        key: &[u8; 32],
-    ) -> Result<Option<KeyBindingRecord>, CallError> {
-        let slot = (sender.clone(), *key);
-        if let Some(binding) = self.binding_cache.get(&slot) {
-            return Ok(Some(binding.clone()));
+        sender: AgentId,
+        packet: SealedPacket,
+        absent: &mut BTreeSet<AgentId>,
+    ) -> Inbound {
+        let slot = (sender.clone(), packet.sender_key);
+        let mut sender_binding = self.binding_cache.get(&slot).cloned();
+        if sender_binding.is_none() && !absent.contains(&sender) {
+            sender_binding = self.find_binding(&sender, &packet.sender_key).await;
+            if sender_binding.is_none() {
+                absent.insert(sender.clone());
+            }
         }
+        Inbound {
+            sender,
+            packet,
+            sender_binding,
+        }
+    }
+
+    async fn find_binding(&mut self, sender: &AgentId, key: &[u8; 32]) -> Option<KeyBindingRecord> {
         let bindings: Vec<KeyBindingRecord> = self
             .caller
             .call("get_encryption_keys", sender.clone())
-            .await?;
-        let found = bindings
-            .into_iter()
-            .find(|binding| binding.public_key == *key);
-        if let Some(binding) = &found {
-            self.binding_cache.insert(slot, binding.clone());
+            .await
+            .ok()?;
+        for binding in bindings {
+            self.binding_cache
+                .insert((sender.clone(), binding.public_key), binding);
         }
-        Ok(found)
+        self.binding_cache.get(&(sender.clone(), *key)).cloned()
     }
 
     /// Sends queued packets, stopping for a recipient at its first failure so

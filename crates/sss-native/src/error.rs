@@ -1,5 +1,6 @@
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use sss_core::SssError;
 use sss_protocol::ProtocolError;
 
@@ -11,15 +12,40 @@ use sss_protocol::ProtocolError;
 pub enum Disposition {
     /// The message is invalid here and always will be. Finish with it.
     Reject,
-    /// The message refers to state that an earlier message might create. It is
-    /// invalid only if no earlier message is still waiting.
-    Reorder,
-    /// The message needs something only the network can supply. Keep it, and
-    /// carry on with later messages.
+    /// The message may become valid once something else arrives. Keep it, and carry
+    /// on with later messages.
     Hold,
     /// This node failed, not the message. Nothing may be concluded about this or
     /// any later message, so stop here until the fault clears.
     Stop,
+}
+
+/// What a kept message is waiting for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Wait {
+    /// A key binding for the sender. Until then the packet cannot be opened, so
+    /// nothing is known about what it contains.
+    SenderKey,
+    /// The invitation to a plan this node has not heard of.
+    Plan,
+    /// A human's decision on the invitation this message follows.
+    Acceptance,
+    /// The owner's share, without which a recovery request cannot be acted on.
+    Share,
+    /// The share for an epoch beyond the newest one held here.
+    Epoch,
+}
+
+impl fmt::Display for Wait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SenderKey => "the sender's key binding",
+            Self::Plan => "an invitation to the plan",
+            Self::Acceptance => "a decision on the invitation",
+            Self::Share => "the owner's share",
+            Self::Epoch => "the share for a newer epoch",
+        })
+    }
 }
 
 /// Errors from native operations. No variant carries secret material.
@@ -71,8 +97,17 @@ pub enum Error {
         /// The manifest's enrolment policy.
         required: usize,
     },
-    /// The operation does not apply in the current state.
+    /// The operation does not apply in the current state, and never will.
     WrongState(&'static str),
+    /// A valid message arrived before something it depends on. Nothing was applied.
+    Awaiting {
+        /// What it depends on.
+        wait: Wait,
+        /// The plan it belongs to.
+        plan_id: [u8; 32],
+        /// When the message lapses by its own authenticated terms, if it does.
+        deadline_ms: Option<u64>,
+    },
     /// The recovery request lifetime is invalid or has elapsed.
     RequestExpired,
     /// This guardian already answered this request.
@@ -92,12 +127,11 @@ impl Error {
             | Self::StoreCorrupted
             | Self::MasterKey(_)
             | Self::OutboxFull => Disposition::Stop,
-            Self::SenderKeyUnavailable => Disposition::Hold,
-            Self::UnknownPlan | Self::WrongState(_) | Self::Sss(SssError::IncorrectEpoch) => {
-                Disposition::Reorder
-            }
+            Self::SenderKeyUnavailable | Self::Awaiting { .. } => Disposition::Hold,
             Self::Sss(_)
             | Self::Protocol(_)
+            | Self::UnknownPlan
+            | Self::WrongState(_)
             | Self::StaleEpoch
             | Self::ShareConflict
             | Self::WeakPublicKey
@@ -141,6 +175,7 @@ impl fmt::Display for Error {
                 write!(f, "{accepted} guardians accepted, {required} required")
             }
             Self::WrongState(reason) => write!(f, "wrong state: {reason}"),
+            Self::Awaiting { wait, .. } => write!(f, "waiting for {wait}"),
             Self::RequestExpired => write!(f, "recovery request lifetime invalid or elapsed"),
             Self::AlreadyAnswered => write!(f, "request already answered"),
             Self::OutboxFull => write!(f, "outbox is full"),

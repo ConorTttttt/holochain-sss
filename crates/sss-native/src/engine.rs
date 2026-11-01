@@ -33,7 +33,7 @@ use sss_protocol::{
 use zeroize::Zeroizing;
 
 use crate::channel::{validate_public_key, ChannelKey};
-use crate::error::Disposition;
+use crate::error::{Disposition, Wait};
 use crate::store::{MessageSlot, SecureStore, Tx};
 use crate::{Error, Result};
 
@@ -45,19 +45,29 @@ const REQUESTS: &str = "requests";
 const OUTBOX: &str = "outbox";
 const INBOX_CURSOR: &str = "inbox-cursor";
 const INBOX_SETTLED: &str = "inbox-settled";
-const INBOX_HELD: &str = "inbox-held";
+/// Schedules of quarantined messages, by chain position. Read on every pass.
+const INBOX_QUARANTINE: &str = "inbox-quarantine";
+/// Their packets, kept apart so that a pass does not decrypt them all.
+const INBOX_QUARANTINE_PACKETS: &str = "inbox-quarantine-packets";
+/// Earlier versions kept only a retry count here and left the packet on the chain,
+/// behind the cursor. Those messages are simply read again.
+const LEGACY_INBOX_HELD: &str = "inbox-held";
 const OUTBOX_COUNTER: &str = "outbox-counter";
 const REQUEST_ID_NONE: [u8; 32] = [0; 32];
 /// Sealed packets awaiting delivery are retained for this long by default.
 const DEFAULT_OUTBOX_TTL_MS: u64 = MAX_REQUEST_TTL_MS;
 /// Bound on queued packets, so a stalled network cannot grow the store forever.
 const DEFAULT_MAX_OUTBOX: usize = 4096;
-/// A held message is given up only after this long and [`MAX_HOLD_ATTEMPTS`]
-/// retries, whichever comes later, so that a node left switched off for a week
-/// does not discard what is waiting for it. Without a limit, any agent could hold
-/// its messages here for good by sealing them under a key it never publishes.
-const MAX_HOLD_MS: u64 = MAX_REQUEST_TTL_MS;
-const MAX_HOLD_ATTEMPTS: u32 = 64;
+/// Bound on quarantined messages, with their packets in the encrypted store. A
+/// message that does not fit stays on the chain, unread, and is reported.
+const DEFAULT_MAX_QUARANTINE: usize = 1024;
+/// A sender can only fill its own share, because a message whose sender key was
+/// never published can be held for good, and quarantine never gives up on one.
+const DEFAULT_MAX_QUARANTINE_PER_SENDER: usize = 64;
+/// First retry of a quarantined message, doubling up to [`RETRY_MAX_MS`]. A change
+/// of the state it waits for brings the retry forward.
+const RETRY_BASE_MS: u64 = 1000;
+const RETRY_MAX_MS: u64 = 60 * 60 * 1000;
 
 /// A plan and epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -164,15 +174,18 @@ pub struct Inbound {
 
 /// Progress through the inbox, from [`Engine::begin_inbox`].
 ///
-/// Inbox messages have chain positions. Every position up to the cursor is
-/// finished, and the cursor never passes a message that is not: one still held
-/// keeps it back, while later messages are recorded as settled one by one so that
+/// Inbox messages have chain positions. Every position up to the cursor is either
+/// finished or quarantined, and quarantine owns its packets, so the chain need not
+/// be read there again. Later messages are recorded as settled one by one so that
 /// they are not handled twice. A process that dies mid-pass redoes at most the
 /// message it was on, which the replay ledger makes harmless.
 pub struct InboxPass {
     cursor: u64,
     settled: BTreeSet<u64>,
-    held: BTreeMap<u64, HeldMessage>,
+    quarantine: BTreeMap<u64, Quarantined>,
+    tried: BTreeSet<u64>,
+    /// The first position this pass could not finish or quarantine.
+    blocked: Option<u64>,
 }
 
 impl InboxPass {
@@ -181,16 +194,59 @@ impl InboxPass {
         self.cursor
     }
 
-    /// True if the message at `sequence` needs no further handling.
+    /// True if the message at `sequence` need not be read from the inbox.
     pub fn is_settled(&self, sequence: u64) -> bool {
-        sequence <= self.cursor || self.settled.contains(&sequence)
+        sequence <= self.cursor
+            || self.settled.contains(&sequence)
+            || self.quarantine.contains_key(&sequence)
+    }
+
+    /// How many messages are in quarantine.
+    pub fn quarantined(&self) -> usize {
+        self.quarantine.len()
+    }
+
+    fn block(&mut self, sequence: u64) {
+        self.blocked = Some(self.blocked.map_or(sequence, |first| first.min(sequence)));
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct HeldMessage {
-    first_held_ms: u64,
-    attempts: u32,
+/// A message kept until what it needs arrives. See [`Engine::quarantine`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quarantined {
+    /// Sender as authenticated by the conductor.
+    pub sender: AgentId,
+    /// The key the packet claims to be from.
+    pub sender_key: [u8; 32],
+    /// What it is waiting for.
+    pub wait: Wait,
+    /// Its plan. Unknown while the packet cannot be opened.
+    pub plan_id: Option<[u8; 32]>,
+    /// When it lapses by its own authenticated terms. `None` for a message whose
+    /// protocol format has no deadline, or one not opened yet.
+    pub deadline_ms: Option<u64>,
+    /// When it was first kept.
+    pub first_held_ms: u64,
+    /// How many times it has been tried.
+    pub attempts: u32,
+    /// When it is next tried, unless what it waits for arrives sooner.
+    pub next_retry_ms: u64,
+}
+
+/// A quarantined message that is due, for [`Engine::process_inbox`] again.
+pub struct DueMessage {
+    /// Its chain position.
+    pub sequence: u64,
+    /// Sender as authenticated by the conductor.
+    pub sender: AgentId,
+    /// The packet, as it arrived.
+    pub packet: SealedPacket,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeptPacket {
+    sender: AgentId,
+    packet: SealedPacket,
 }
 
 /// The outcome of [`Engine::process_inbox`].
@@ -200,11 +256,13 @@ pub enum InboxOutcome {
     Applied(Event),
     /// The message is invalid and is finished.
     Rejected(Error),
-    /// The message is kept for a later pass. Later messages may proceed.
+    /// The message is in quarantine, durably, and has not taken effect. Later
+    /// messages may proceed.
     Held(Error),
-    /// The message was held for as long as the policy allows and is finished,
-    /// without having taken effect. See [`MAX_HOLD_MS`].
-    Abandoned(Error),
+    /// The message belongs in quarantine, which is full. It has not taken effect and
+    /// stays on the chain: the cursor stays behind it, so it is read again. Later
+    /// messages may proceed.
+    Overflowed(Error),
     /// This node cannot process messages at present. The message is untouched.
     /// End the pass: a later message might depend on this one.
     Stopped(Error),
@@ -358,6 +416,14 @@ pub struct Engine {
     channel: ChannelKey,
     sessions: HashMap<[u8; 32], RecoverySession>,
     max_outbox: usize,
+    max_quarantine: usize,
+    max_quarantine_per_sender: usize,
+    /// Quarantined messages to try without waiting for their schedule. Not persisted:
+    /// a new process tries everything once instead.
+    ready: BTreeSet<u64>,
+    /// Plans whose state changed outside a pass.
+    woken_plans: BTreeSet<[u8; 32]>,
+    resume: bool,
 }
 
 fn plan_key(plan_id: &[u8; 32], epoch: u64) -> [u8; 40] {
@@ -417,6 +483,12 @@ fn inbox_sequence(id: &[u8]) -> Result<u64> {
     id.try_into()
         .map(u64::from_be_bytes)
         .map_err(|_| Error::StoreCorrupted)
+}
+
+fn retry_delay_ms(attempts: u32) -> u64 {
+    RETRY_BASE_MS
+        .saturating_mul(1u64 << attempts.saturating_sub(1).min(16))
+        .min(RETRY_MAX_MS)
 }
 
 fn random_id() -> [u8; 32] {
@@ -486,6 +558,9 @@ impl Engine {
                 Some(_) => {}
                 None => tx.put_record(IDENTITY, b"agent", agent.as_bytes())?,
             }
+            for (id, _) in tx.list_records(LEGACY_INBOX_HELD)? {
+                tx.delete_record(LEGACY_INBOX_HELD, &id)?;
+            }
             match tx.get_record(IDENTITY, b"channel-key")? {
                 Some(bytes) => {
                     let secret: &[u8; 32] = bytes
@@ -507,6 +582,11 @@ impl Engine {
             channel,
             sessions: HashMap::new(),
             max_outbox: DEFAULT_MAX_OUTBOX,
+            max_quarantine: DEFAULT_MAX_QUARANTINE,
+            max_quarantine_per_sender: DEFAULT_MAX_QUARANTINE_PER_SENDER,
+            ready: BTreeSet::new(),
+            woken_plans: BTreeSet::new(),
+            resume: true,
         })
     }
 
@@ -514,6 +594,13 @@ impl Engine {
     /// [`Error::OutboxFull`], so a stalled network cannot grow the store forever.
     pub fn set_outbox_limit(&mut self, limit: usize) {
         self.max_outbox = limit;
+    }
+
+    /// Bounds quarantine, in all and for each sender. See
+    /// [`InboxOutcome::Overflowed`] for what happens beyond that.
+    pub fn set_quarantine_limits(&mut self, total: usize, per_sender: usize) {
+        self.max_quarantine = total;
+        self.max_quarantine_per_sender = per_sender;
     }
 
     /// This agent's identity.
@@ -553,28 +640,45 @@ impl Engine {
     }
 
     /// Starts a pass over the inbox. Read messages after [`InboxPass::cursor`],
-    /// oldest first, give each one not yet settled to [`Engine::process_inbox`],
-    /// and end with [`Engine::finish_inbox`].
+    /// oldest first, give each one not yet settled to [`Engine::process_inbox`], then
+    /// do the same with [`Engine::due_messages`], and end with
+    /// [`Engine::finish_inbox`].
     pub fn begin_inbox(&mut self) -> Result<InboxPass> {
-        self.store.transaction(|tx| {
+        let (cursor, settled, quarantine) = self.store.transaction(|tx| {
             let mut settled = BTreeSet::new();
             for (id, _) in tx.list_records(INBOX_SETTLED)? {
                 settled.insert(inbox_sequence(&id)?);
             }
-            let mut held = BTreeMap::new();
-            for (id, value) in tx.list_records(INBOX_HELD)? {
-                held.insert(inbox_sequence(&id)?, decode(&value)?);
+            let mut quarantine = BTreeMap::new();
+            for (id, value) in tx.list_records(INBOX_QUARANTINE)? {
+                quarantine.insert(inbox_sequence(&id)?, decode::<Quarantined>(&value)?);
             }
-            Ok(InboxPass {
-                cursor: tx.counter(INBOX_CURSOR)?,
-                settled,
-                held,
-            })
+            Ok((tx.counter(INBOX_CURSOR)?, settled, quarantine))
+        })?;
+        if std::mem::take(&mut self.resume) {
+            self.ready.extend(quarantine.keys());
+        }
+        for (sequence, entry) in &quarantine {
+            if entry
+                .plan_id
+                .is_some_and(|plan_id| self.woken_plans.contains(&plan_id))
+            {
+                self.ready.insert(*sequence);
+            }
+        }
+        self.woken_plans.clear();
+        Ok(InboxPass {
+            cursor,
+            settled,
+            quarantine,
+            tried: BTreeSet::new(),
+            blocked: None,
         })
     }
 
     /// Handles the inbox message at chain position `sequence`, and records what
-    /// became of it. See [`Error::disposition`] for how failures are treated.
+    /// became of it, whether it is new or from [`Engine::due_messages`]. See
+    /// [`Error::disposition`] for how failures are treated.
     pub fn process_inbox(
         &mut self,
         pass: &mut InboxPass,
@@ -582,65 +686,211 @@ impl Engine {
         inbound: Inbound,
         now_ms: u64,
     ) -> Result<InboxOutcome> {
+        pass.tried.insert(sequence);
+        let sender = inbound.sender.clone();
+        let packet = inbound.packet.clone();
+        if inbound.sender_binding.is_some() {
+            self.wake(pass, |entry| {
+                entry.wait == Wait::SenderKey
+                    && entry.sender == sender
+                    && entry.sender_key == packet.sender_key
+            });
+        }
+        self.ready.remove(&sequence);
         let error = match self.handle_inbound(inbound, now_ms) {
             Ok(event) => {
                 self.settle_inbox(pass, sequence)?;
+                // These are the events that create what a kept message can wait for.
+                if let Event::GuardianInvited { plan, .. } | Event::ShareStored { plan, .. } =
+                    &event
+                {
+                    let plan_id = plan.plan_id;
+                    self.wake(pass, |entry| entry.plan_id == Some(plan_id));
+                }
                 return Ok(InboxOutcome::Applied(event));
             }
             Err(error) => error,
         };
-        let hold = match error.disposition() {
-            Disposition::Stop => return Ok(InboxOutcome::Stopped(error)),
-            Disposition::Reject => false,
-            Disposition::Reorder => pass.held.range(..sequence).next().is_some(),
-            Disposition::Hold => true,
+        match error.disposition() {
+            Disposition::Stop => {
+                if !pass.quarantine.contains_key(&sequence) {
+                    pass.block(sequence);
+                }
+                Ok(InboxOutcome::Stopped(error))
+            }
+            Disposition::Reject => {
+                self.settle_inbox(pass, sequence)?;
+                Ok(InboxOutcome::Rejected(error))
+            }
+            Disposition::Hold => self.hold(pass, sequence, sender, packet, error, now_ms),
+        }
+    }
+
+    fn hold(
+        &mut self,
+        pass: &mut InboxPass,
+        sequence: u64,
+        sender: AgentId,
+        packet: SealedPacket,
+        error: Error,
+        now_ms: u64,
+    ) -> Result<InboxOutcome> {
+        let (wait, plan_id, deadline_ms) = match error {
+            Error::Awaiting {
+                wait,
+                plan_id,
+                deadline_ms,
+            } => (wait, Some(plan_id), deadline_ms),
+            _ => (Wait::SenderKey, None, None),
         };
-        if !hold {
-            self.settle_inbox(pass, sequence)?;
-            return Ok(InboxOutcome::Rejected(error));
+        let earlier = pass.quarantine.get(&sequence);
+        if earlier.is_none() {
+            let from_sender = pass
+                .quarantine
+                .values()
+                .filter(|entry| entry.sender == sender)
+                .count();
+            if pass.quarantine.len() >= self.max_quarantine
+                || from_sender >= self.max_quarantine_per_sender
+            {
+                pass.block(sequence);
+                return Ok(InboxOutcome::Overflowed(error));
+            }
         }
-        let mut held = pass.held.get(&sequence).copied().unwrap_or(HeldMessage {
-            first_held_ms: now_ms,
-            attempts: 0,
-        });
-        held.attempts = held.attempts.saturating_add(1);
-        if held.attempts >= MAX_HOLD_ATTEMPTS
-            && now_ms.saturating_sub(held.first_held_ms) >= MAX_HOLD_MS
-        {
-            self.settle_inbox(pass, sequence)?;
-            return Ok(InboxOutcome::Abandoned(error));
-        }
-        self.store
-            .transaction(|tx| put(tx, INBOX_HELD, &sequence.to_be_bytes(), &held))?;
-        pass.held.insert(sequence, held);
+        let attempts = earlier.map_or(0, |entry| entry.attempts).saturating_add(1);
+        let entry = Quarantined {
+            sender: sender.clone(),
+            sender_key: packet.sender_key,
+            wait,
+            plan_id: plan_id.or(earlier.and_then(|entry| entry.plan_id)),
+            deadline_ms: deadline_ms.or(earlier.and_then(|entry| entry.deadline_ms)),
+            first_held_ms: earlier.map_or(now_ms, |entry| entry.first_held_ms),
+            attempts,
+            next_retry_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
+        };
+        let id = sequence.to_be_bytes();
+        let keep_packet = earlier.is_none();
+        self.store.transaction(|tx| {
+            if keep_packet {
+                let kept = KeptPacket { sender, packet };
+                put(tx, INBOX_QUARANTINE_PACKETS, &id, &kept)?;
+            }
+            put(tx, INBOX_QUARANTINE, &id, &entry)
+        })?;
+        pass.quarantine.insert(sequence, entry);
         Ok(InboxOutcome::Held(error))
+    }
+
+    fn wake(&mut self, pass: &InboxPass, matches: impl Fn(&Quarantined) -> bool) {
+        for (sequence, entry) in &pass.quarantine {
+            if matches(entry) {
+                self.ready.insert(*sequence);
+            }
+        }
     }
 
     fn settle_inbox(&mut self, pass: &mut InboxPass, sequence: u64) -> Result<()> {
         let id = sequence.to_be_bytes();
         self.store.transaction(|tx| {
-            tx.delete_record(INBOX_HELD, &id)?;
+            tx.delete_record(INBOX_QUARANTINE, &id)?;
+            tx.delete_record(INBOX_QUARANTINE_PACKETS, &id)?;
             tx.put_record(INBOX_SETTLED, &id, &[])
         })?;
-        pass.held.remove(&sequence);
+        pass.quarantine.remove(&sequence);
         pass.settled.insert(sequence);
         Ok(())
     }
 
-    /// Moves the cursor up to the first message not finished.
+    /// Up to `limit` quarantined messages to try again now, oldest first: those
+    /// whose time has come, whose deadline has passed, or whose state has changed.
+    /// Call this after reading the inbox, and until it returns nothing. A message
+    /// tried in this pass comes back only if something it waits for has changed.
+    pub fn due_messages(
+        &mut self,
+        pass: &InboxPass,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<DueMessage>> {
+        let ready = &self.ready;
+        let due: Vec<u64> = pass
+            .quarantine
+            .iter()
+            .filter(|(sequence, entry)| {
+                ready.contains(sequence)
+                    || (!pass.tried.contains(sequence)
+                        && (entry.next_retry_ms <= now_ms
+                            || entry.deadline_ms.is_some_and(|deadline| deadline <= now_ms)))
+            })
+            .map(|(sequence, _)| *sequence)
+            .take(limit)
+            .collect();
+        self.store.transaction(|tx| {
+            due.iter()
+                .map(|sequence| {
+                    let kept: KeptPacket =
+                        get(tx, INBOX_QUARANTINE_PACKETS, &sequence.to_be_bytes())?
+                            .ok_or(Error::StoreCorrupted)?;
+                    Ok(DueMessage {
+                        sequence: *sequence,
+                        sender: kept.sender,
+                        packet: kept.packet,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Moves the cursor as far as every earlier position allows.
     pub fn finish_inbox(&mut self, pass: InboxPass) -> Result<()> {
-        let highest = pass.settled.last().copied().unwrap_or(pass.cursor);
+        let highest = [
+            pass.settled.last().copied(),
+            pass.quarantine.keys().next_back().copied(),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(pass.cursor);
         let cursor = pass
-            .held
-            .keys()
-            .next()
-            .map_or(highest, |first| first.saturating_sub(1))
+            .blocked
+            .map_or(highest, |first| highest.min(first.saturating_sub(1)))
             .max(pass.cursor);
         self.store.transaction(|tx| {
             for sequence in pass.settled.range(..=cursor) {
                 tx.delete_record(INBOX_SETTLED, &sequence.to_be_bytes())?;
             }
             tx.set_counter(INBOX_CURSOR, cursor)
+        })
+    }
+
+    /// Every message in quarantine, oldest first, for an operator to inspect.
+    pub fn quarantine(&mut self) -> Result<Vec<(u64, Quarantined)>> {
+        self.store.transaction(|tx| {
+            tx.list_records(INBOX_QUARANTINE)?
+                .into_iter()
+                .map(|(id, value)| Ok((inbox_sequence(&id)?, decode(&value)?)))
+                .collect()
+        })
+    }
+
+    /// Has the next pass try every quarantined message, whatever its schedule.
+    pub fn retry_quarantine(&mut self) {
+        self.resume = true;
+    }
+
+    /// Discards a quarantined message for good. This is the one way a message can
+    /// leave quarantine without being judged, so call it only on an operator's
+    /// decision. Returns false if no such message is held.
+    pub fn discard_quarantined(&mut self, sequence: u64) -> Result<bool> {
+        let id = sequence.to_be_bytes();
+        self.ready.remove(&sequence);
+        self.store.transaction(|tx| {
+            if tx.get_record(INBOX_QUARANTINE, &id)?.is_none() {
+                return Ok(false);
+            }
+            tx.delete_record(INBOX_QUARANTINE, &id)?;
+            tx.delete_record(INBOX_QUARANTINE_PACKETS, &id)?;
+            tx.put_record(INBOX_SETTLED, &id, &[])?;
+            Ok(true)
         })
     }
 
@@ -940,7 +1190,9 @@ impl Engine {
             .queue(tx, &manifest.digest())?;
             state.status = status;
             put(tx, GUARDIAN_PLANS, &key, &state)
-        })
+        })?;
+        self.woken_plans.insert(plan.plan_id);
+        Ok(())
     }
 
     /// Requests awaiting this guardian's decision. Expired requests are omitted.
@@ -1099,6 +1351,7 @@ impl Engine {
             channel,
             sessions,
             max_outbox,
+            ..
         } = self;
         let request_id = random_id();
         let destination = ChannelKey::generate();
@@ -1196,18 +1449,24 @@ impl Engine {
             packet,
             sender_binding,
         } = inbound;
+        let via_static_key = packet.recipient_key == self.channel.public_key();
+        let session = self
+            .sessions
+            .values()
+            .find(|session| session.destination.public_key() == packet.recipient_key);
+        // These hold whether or not a key binding ever arrives, so wait for nothing.
+        match session {
+            None if !via_static_key => return Err(Error::WrongRecipient),
+            Some(session) if session.expires_at_ms <= now_ms => return Err(Error::RequestExpired),
+            _ => {}
+        }
+        let session_id = session.map(|session| session.request_id);
         let binding = sender_binding.ok_or(Error::SenderKeyUnavailable)?;
         // `open` below requires the packet's sender key to equal this binding's.
         if binding.author != sender {
             return Err(Error::UntrustedSenderKey);
         }
 
-        let via_static_key = packet.recipient_key == self.channel.public_key();
-        let session_id = self
-            .sessions
-            .values()
-            .find(|session| session.destination.public_key() == packet.recipient_key)
-            .map(|session| session.request_id);
         let (context, payload) = if via_static_key {
             self.channel.open(&binding.public_key, &packet)?
         } else {
@@ -1240,6 +1499,7 @@ impl Engine {
             channel,
             sessions,
             max_outbox,
+            ..
         } = self;
         let max_outbox = *max_outbox;
         store.transaction(|tx| {
@@ -1422,12 +1682,17 @@ fn on_share_delivery(
     max_outbox: usize,
 ) -> Result<Event> {
     let key = plan_key(&plan.plan_id, plan.epoch);
-    let mut state: GuardianPlan = get(tx, GUARDIAN_PLANS, &key)?.ok_or(Error::UnknownPlan)?;
-    if state.status != GuardianStatus::Accepted {
-        return Err(Error::WrongState(
-            "share delivered to a guardian that has not accepted",
-        ));
-    }
+    let awaiting = |wait| Error::Awaiting {
+        wait,
+        plan_id: plan.plan_id,
+        deadline_ms: None,
+    };
+    let Some(mut state) = get::<GuardianPlan>(tx, GUARDIAN_PLANS, &key)? else {
+        return Err(match tx.epoch_floor(&plan.plan_id)? {
+            Some(floor) if plan.epoch < floor => Error::StaleEpoch,
+            _ => awaiting(Wait::Plan),
+        });
+    };
     let manifest = PlanManifest::from_bytes(&state.manifest)?;
     if context.sender != manifest.owner || packet.sender_key != state.owner_key {
         return Err(Error::UntrustedSenderKey);
@@ -1448,6 +1713,16 @@ fn on_share_delivery(
         ));
     }
     sealed_plan.verify_share(&share)?;
+    // Last, so that only a share proven valid can wait for a human's decision.
+    match state.status {
+        GuardianStatus::Accepted => {}
+        GuardianStatus::Invited => return Err(awaiting(Wait::Acceptance)),
+        GuardianStatus::Declined | GuardianStatus::Holding => {
+            return Err(Error::WrongState(
+                "share delivered to a guardian that has not accepted",
+            ));
+        }
+    }
     let digest = sealed_plan.digest();
     tx.put_share(agent, &digest, &share)?;
     // Epochs below this one are unusable now that the share has been replaced.
@@ -1514,29 +1789,9 @@ fn on_recovery_request(
     plan: PlanRef,
     now_ms: u64,
 ) -> Result<Event> {
-    let key = plan_key(&plan.plan_id, plan.epoch);
-    let Some(state) = get::<GuardianPlan>(tx, GUARDIAN_PLANS, &key)? else {
-        return Err(match tx.epoch_floor(&plan.plan_id)? {
-            Some(_) => Error::Sss(SssError::IncorrectEpoch),
-            None => Error::UnknownPlan,
-        });
-    };
-    if state.status != GuardianStatus::Holding {
-        return Err(Error::WrongState(
-            "this guardian holds no share for that epoch",
-        ));
-    }
-    if tx.get_share(&plan.plan_id, plan.epoch, agent)?.is_none() {
-        return Err(Error::Sss(SssError::IncorrectEpoch));
-    }
-    let manifest = PlanManifest::from_bytes(&state.manifest)?;
-    if !manifest.requesters.contains(&context.sender) {
-        return Err(Error::NotAuthorized);
-    }
+    // Whatever needs no local state comes first, so that a message that can never
+    // succeed is refused now rather than kept until its prerequisites arrive.
     let body = RecoveryRequestBody::from_bytes(payload)?;
-    if Some(body.plan_digest) != state.plan_digest {
-        return Err(Error::Sss(SssError::IncorrectRecoveryPlan));
-    }
     if body.requester_binding != binding.action {
         return Err(Error::UntrustedSenderKey);
     }
@@ -1548,6 +1803,40 @@ fn on_recovery_request(
         || body.issued_at_ms > now_ms.saturating_add(MAX_CLOCK_SKEW_MS)
     {
         return Err(Error::RequestExpired);
+    }
+    let awaiting = |wait| Error::Awaiting {
+        wait,
+        plan_id: plan.plan_id,
+        deadline_ms: Some(body.expires_at_ms),
+    };
+    let key = plan_key(&plan.plan_id, plan.epoch);
+    let Some(state) = get::<GuardianPlan>(tx, GUARDIAN_PLANS, &key)? else {
+        return Err(match tx.epoch_floor(&plan.plan_id)? {
+            None => awaiting(Wait::Plan),
+            Some(floor) if plan.epoch > floor => awaiting(Wait::Epoch),
+            Some(_) => Error::Sss(SssError::IncorrectEpoch),
+        });
+    };
+    let manifest = PlanManifest::from_bytes(&state.manifest)?;
+    if !manifest.requesters.contains(&context.sender) {
+        return Err(Error::NotAuthorized);
+    }
+    match state.status {
+        GuardianStatus::Holding => {}
+        GuardianStatus::Invited | GuardianStatus::Accepted => {
+            return Err(awaiting(Wait::Share));
+        }
+        GuardianStatus::Declined => {
+            return Err(Error::WrongState(
+                "this guardian declined to hold a share for that epoch",
+            ));
+        }
+    }
+    if tx.get_share(&plan.plan_id, plan.epoch, agent)?.is_none() {
+        return Err(Error::Sss(SssError::IncorrectEpoch));
+    }
+    if Some(body.plan_digest) != state.plan_digest {
+        return Err(Error::Sss(SssError::IncorrectRecoveryPlan));
     }
     if get::<StoredRequest>(tx, REQUESTS, &context.request_id)?.is_some() {
         return Err(Error::AlreadyAnswered);

@@ -161,8 +161,9 @@ let key = node.complete_recovery(&request_id)?; // Zeroizing<Vec<u8>>
 ### Everyone
 
 `poll()` sends queued packets, handles the inbox, and returns a `PollReport`:
-`events`, `rejected` messages with reasons, the number of `deferred` messages,
-`abandoned` messages, `stalled` if the inbox could not be finished, the number of
+`events`, `rejected` messages with reasons, the number of `deferred` messages in
+quarantine, `overflowed` messages that did not fit there, `stalled` if the inbox
+could not be finished, the number of
 packets `sent`, the number left `unsent` in the outbox when the poll ended, and
 `deliveries`, recording how long each attempt took and why it failed. A packet that
 fails twice in a poll is two `deliveries` and one `unsent`.
@@ -177,10 +178,49 @@ finishes with a message only when that is safe:
 | What happened | Treatment | Reported as |
 |---|---|---|
 | The message is invalid: authentication, sender binding, plan, epoch, format or authorization | Finished, never retried | `rejected` |
+| A recovery request lapsed, by the deadline in the request itself | Finished | `rejected` |
 | This node failed: storage, a full outbox, unreadable local state | The poll stops there and resumes from that message next time, because a later message might depend on it | `stalled` |
-| The sender's key binding has not arrived | Held and retried, while later messages proceed | `deferred` |
-| It refers to a plan or state that a held message may create | Held with that message. Rejected if none is held | `deferred` or `rejected` |
-| Held for 7 days and 64 polls, whichever is later | Given up, so that no agent can keep messages here for ever by sealing them under a key it never publishes | `abandoned` |
+| It could still become valid: see below | Kept in quarantine while later messages proceed | `deferred` |
+| It belongs in quarantine, which is full | Stays on the chain, unread and behind the cursor, and is read again by every poll. Later messages proceed | `overflowed` |
+
+Quarantine is what happens to a message that cannot be judged yet. It is never given
+up on for having waited too long, whatever has been unavailable and for however long,
+because the sender no longer has it and no time limit can tell a late binding from one
+that will never come.
+
+| Waiting for (`Wait`) | Meaning | Ends when |
+|---|---|---|
+| `SenderKey` | No binding for the sender's key, so the packet cannot be opened | The binding appears |
+| `Plan` | A share or request for a plan this node has not heard of | The invitation arrives |
+| `Acceptance` | A share, proven valid, ahead of this guardian's decision | The guardian decides |
+| `Share` | An authorized request ahead of the share | The share arrives |
+| `Epoch` | A request for an epoch newer than any held here | That epoch's share arrives |
+
+Arrival order is never taken as evidence: each case above is decided from the
+message's authenticated contents and this node's state, so a message waits however
+early it arrives. A request is checked for what it can be checked for at once
+(format, authorization once the manifest is known, its binding, its deadline) and
+refused then if it fails. Waiting therefore cannot outlive a request's own deadline, 7
+days at most. Messages whose format carries no deadline get no invented one.
+
+A quarantined message and its packet are in the encrypted store and survive restarts.
+It is retried after 1 second, doubling to at most an hour between tries, and at once
+when the state it waits for changes, or when another message shows its sender's key
+has appeared. A new process tries each one once. One poll tries at most 64, and looks
+up a missing sender's key once. The message stays out of the replay ledger until it
+takes effect, so its effects still commit once, together with its slot.
+
+Quarantine holds 1024 messages, and 64 from any one sender, because a sender can seal
+messages under a key it never publishes and they will wait for ever. Those limits
+are `Engine::set_quarantine_limits`. A sender therefore cannot displace anyone else
+except by many identities, and what does not fit is still not lost, but reported. An
+operator can look with `quarantine()` and end a stalled wait with
+`discard_quarantined(position)`, the one thing that removes a message unjudged.
+
+Two messages are final even though they were sent in good faith, because the key that
+could open them no longer exists: a response to a recovery session that ended or was
+lost in a restart, and a message for a plan this node owned before losing its native
+state. Both are `rejected`, and in both cases the remedy is a new request or plan.
 
 `stalled` needs attention if it persists. A full outbox clears as packets are
 delivered or expire. Retried messages are safe to repeat: a message's effects and
@@ -228,6 +268,9 @@ for (position, inbound) in my_inbox_after(pass.cursor()) {
         InboxOutcome::Stopped(error) => break,
         outcome => report(outcome),
     }
+}
+for message in engine.due_messages(&pass, now_ms, 64)? {
+    // The same again, with a fresh binding lookup: repeat until nothing is due.
 }
 engine.finish_inbox(pass)?;
 ```

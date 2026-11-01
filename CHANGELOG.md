@@ -31,11 +31,22 @@ package version.
   The write is now strict and `send_sealed` retries it. **Mixed versions:** the DNA
   hash is unchanged, so this coordinator shares a network with the previous one.
 - `PollReport.unsent` counted failed attempts. It now counts what is left in the outbox.
+- A valid message could be given up on after 7 days and 64 polls, and a recovery
+  request that arrived before its share was rejected. A message that may yet become
+  valid now waits in a durable quarantine, and whether it may is decided from its
+  contents and this node's state, not its position in the inbox. **Breaking:**
+  `InboxOutcome::Abandoned`, `PollReport.abandoned` and `Disposition::Reorder` are gone.
+  A share ahead of a guardian's decision is now held, not refused, and only if valid.
+- `core-identity.py` could poll for ever on a core that kept growing.
 
 ### Added
 
-- `Error::OutboxFull`, `Disposition`, and `PollReport`'s `abandoned` and `stalled`.
-- `Engine::{begin_inbox, process_inbox, finish_inbox, set_outbox_limit}`.
+- `Error::OutboxFull`, `Disposition`, and `PollReport`'s `overflowed` and `stalled`.
+- `Engine::{begin_inbox, process_inbox, due_messages, finish_inbox, set_outbox_limit}`.
+- Quarantine: `Error::Awaiting`, `Wait`, `Quarantined`, `InboxOutcome::{Held, Overflowed}`,
+  `Engine::{quarantine, retry_quarantine, discard_quarantined, set_quarantine_limits}`
+  and `SssNode::{poll_at, quarantine, discard_quarantined}`. Existing stores need no
+  migration: records of the old form are removed, and those messages are read again.
 
 ### Changed since the initial commit
 
