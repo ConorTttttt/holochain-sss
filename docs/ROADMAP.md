@@ -231,3 +231,24 @@ passed seven times, four at 4 jobs and three at 2 jobs: 112 processes, 0 failure
 ([run 41133834475](https://github.com/ConorTttttt/holochain-sss/actions/runs/41133834475)),
 producing the same DNA hash as local builds. `Conductors` has not run on GitHub, because
 `workflow_dispatch` needs the workflow on the default branch.
+
+## Second review remediation, 2026-11-01
+
+Five findings from the second independent review, on `fix/codex-review-round2`. The
+original abort remains unexplained, and nothing here bears on it.
+
+- **Message durability.** Nothing is given up on for waiting. Messages wait in a durable
+  quarantine, and arrival order is no longer evidence of anything. See `docs/API.md`.
+- **Conductor lifecycle.** A `Network` owns each conductor from creation. Directories
+  outlast their workers, and are kept if cleanup falls short.
+- **Core discovery.** The deadline holds on every pass.
+- **Evidence.** 33 conductor tests: 31 passed. One failure was a test race, fixed and
+  rerun. The other is the `dht` worker below. 75 of 75 native mutants killed.
+- **Open: the `dht` worker is not confined to restart tests.** It failed one run of the
+  WebSocket test (6 workers, in the suite, then 24 of 24 clean) and one `demo.sh --check`
+  (reason lost: that script discarded stderr, which it no longer does for a failure; 13
+  later runs clean). The demonstration at `e5548d5` failed the same way in 1 of 10 runs
+  and the new code in 0 of 10, with the same load. At `e5548d5` the open files were
+  already `(deleted)`, which is the directory defect fixed here. The samples are too
+  small to say that the rate changed in either direction. The barrier still fails such
+  a run, and the database directories are now kept for study.

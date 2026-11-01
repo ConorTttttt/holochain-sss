@@ -14,12 +14,14 @@ if [ "${1:-}" != --check ]; then
 fi
 
 output="$(mktemp)"
-trap 'rm -f "$output"' EXIT
+errors="$(mktemp)"
+trap 'rm -f "$output" "$errors"' EXIT
 run_case() {
   local offline=$1 expected_code=$2 expected_line=$3 code=0
   cargo run --locked -p social-recovery -- --guardians 5 --threshold 3 --offline "$offline" \
-    2>/dev/null | tee "$output" || code=${PIPESTATUS[0]}
+    2>"$errors" | tee "$output" || code=${PIPESTATUS[0]}
   if [ "$code" -ne "$expected_code" ] || ! grep -q "$expected_line" "$output"; then
+    tail -n 20 "$errors" >&2
     echo "FAIL: --offline $offline exited $code, expected $expected_code and \"$expected_line\"" >&2
     exit 1
   fi
