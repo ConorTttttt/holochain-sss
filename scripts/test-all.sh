@@ -13,6 +13,7 @@ RUSTFLAGS='--cfg getrandom_backend="custom"' \
 cargo test --locked
 cargo test --locked -p sss-holochain
 cargo test --locked -p sss-native --features insecure-dev-keyfile
+python3 scripts/diag/test_core_identity.py
 scripts/check-key-boundary.sh
 scripts/check-repo.sh
 scripts/test-conductors-isolated.sh

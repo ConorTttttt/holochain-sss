@@ -12,14 +12,22 @@ process notes and B's build id in the memory image of the mapped executable.
 Rust test binaries here have no build id. For those, B must be mapped in the core
 and still have the hash given by --sha256, taken before the process started.
 
-It exits 1 and says why if there is no such core. It never offers a near match.
+It exits 1 and says why if there is no such core, and exits 3 if the core was
+still being written when --wait ran out: a partial core proves nothing, so it is
+never treated as found. It never offers a near match.
 """
 import argparse
+import collections
 import hashlib
 import os
 import struct
 import sys
 import time
+
+Refusal = collections.namedtuple("Refusal", "code message")
+
+POLL_SECONDS = 0.5
+NO_CORE, INCOMPLETE_CORE = 1, 3
 
 PT_LOAD, PT_NOTE = 1, 4
 NT_PRPSINFO, NT_FILE = 3, 0x46494c45
@@ -118,38 +126,48 @@ def core_build_id(core, binary):
     return None
 
 
-def locate(directory, binary, pid, start, wait):
-    """The core named for this process, once it has stopped growing."""
+def core_sizes(directory, prefix, suffix):
+    """The sizes of the cores named for this process, by path."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return {}
+    sizes = {}
+    for name in names:
+        if name.startswith(prefix) and name.endswith(suffix):
+            path = os.path.join(directory, name)
+            try:
+                sizes[path] = os.path.getsize(path)
+            except OSError:
+                pass
+    return sizes
+
+
+def locate(directory, binary, pid, start, wait, clock=time.monotonic, sleep=time.sleep):
+    """Waits at most `wait` seconds for the cores named for this process to stop
+    growing. Returns (complete, paths): no paths means nothing appeared, and paths
+    that are not complete were still growing, or empty, at the deadline."""
     prefix = "core." + binary.replace("/", "_").replace(".", "_") + "."
     suffix = f".{pid}.{start}"
-    deadline = time.monotonic() + wait
-    size = None
+    deadline = clock() + wait
+    sizes = {}
     while True:
-        try:
-            names = os.listdir(directory)
-        except OSError:
-            names = []
-        named = [n for n in names if n.startswith(prefix) and n.endswith(suffix)]
-        if named:
-            path = os.path.join(directory, named[0])
-            current = os.path.getsize(path)
-            if current == size:
-                return path
-            size = current
-        elif time.monotonic() > deadline:
-            return None
-        time.sleep(0.5)
+        current = core_sizes(directory, prefix, suffix)
+        if current and current == sizes and all(current.values()):
+            return True, sorted(current)
+        sizes = current
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return False, sorted(current)
+        sleep(min(POLL_SECONDS, remaining))
 
 
-def find(options):
-    binary = os.path.realpath(options.binary)
-    path = locate(options.dir, binary, options.pid, options.start, options.wait)
-    if path is None:
-        return f"no core for pid {options.pid} started at {options.start}"
+def refuse_identity(path, binary, pid, sha256):
+    """Why the core at `path` is not this process's, or None if it is."""
     core = Elf(path)
     recorded = core_process_id(core)
-    if recorded != options.pid:
-        return f"{path} records pid {recorded}, not {options.pid}"
+    if recorded != pid:
+        return f"{path} records pid {recorded}, not {pid}"
     expected = file_build_id(Elf(binary))
     if expected is None:
         if not any(mapped == binary for mapped, _, _ in mapped_files(core)):
@@ -158,15 +176,42 @@ def find(options):
         with open(binary, "rb") as contents:
             for block in iter(lambda: contents.read(1 << 20), b""):
                 digest.update(block)
-        if digest.hexdigest() != options.sha256:
+        if digest.hexdigest() != sha256:
             return f"{binary} has no build id and is not the build that ran"
-        print(path)
         return None
     found = core_build_id(core, binary)
     if found != expected:
         return f"{path} has build id {found}, and {binary} has {expected}"
-    print(path)
     return None
+
+
+def find(options, clock=time.monotonic, sleep=time.sleep):
+    binary = os.path.realpath(options.binary)
+    complete, paths = locate(
+        options.dir, binary, options.pid, options.start, options.wait, clock, sleep
+    )
+    if not paths:
+        return Refusal(NO_CORE, f"no core for pid {options.pid} started at {options.start}")
+    if not complete:
+        return Refusal(
+            INCOMPLETE_CORE,
+            f"incomplete core for pid {options.pid}: {paths[0]} not finished "
+            f"after {options.wait}s",
+        )
+    reasons = []
+    for path in paths:
+        try:
+            reason = refuse_identity(path, binary, options.pid, options.sha256)
+        except (ValueError, struct.error, IndexError):
+            # A writer that paused looks finished. The file can still be cut short.
+            return Refusal(
+                INCOMPLETE_CORE, f"incomplete core for pid {options.pid}: {path} is truncated"
+            )
+        if reason is None:
+            print(path)
+            return None
+        reasons.append(reason)
+    return Refusal(NO_CORE, "; ".join(reasons))
 
 
 def main():
@@ -188,8 +233,8 @@ def main():
         return 0
     refused = find(options)
     if refused:
-        print(refused, file=sys.stderr)
-        return 1
+        print(refused.message, file=sys.stderr)
+        return refused.code
     return 0
 
 
