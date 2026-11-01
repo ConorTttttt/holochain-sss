@@ -106,7 +106,7 @@ MUTATIONS = [
      "| Self::OutboxFull => Disposition::Stop,",
      "=> Disposition::Stop,\n            Self::OutboxFull => Disposition::Reject,"),
     ("local failure ends the message", f"{NATIVE}/engine.rs",
-     "Disposition::Stop => return Ok(InboxOutcome::Stopped(error)),", "Disposition::Stop => false,"),
+     "            Disposition::Stop => {\n                if !pass", "            Disposition::Stop => {\n                self.settle_inbox(pass, sequence)?;\n                if !pass"),
     ("cursor passes a message that did not fit", f"{NATIVE}/engine.rs",
      ".map_or(highest, |first| highest.min(first.saturating_sub(1)))", ".map_or(highest, |_| highest)"),
     ("settled message handled again", f"{NATIVE}/engine.rs",

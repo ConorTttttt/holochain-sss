@@ -428,6 +428,33 @@ fn a_flood_that_can_never_be_authenticated_cannot_fill_quarantine() {
 }
 
 #[test]
+fn a_message_quarantined_beyond_the_cursor_is_not_read_twice() {
+    let mut net = Net::new(3);
+    let plan = shares_in_flight(&mut net, 2, &[7; 32]);
+    engine(&mut net, 1).set_quarantine_limits(8, 1);
+    let mut pass = engine(&mut net, 1).begin_inbox().unwrap();
+    let message = inbound(&net, 2, unpublished(&net, plan, 1), false);
+    process(&mut net, 1, &mut pass, 3, message, NOW);
+    let message = inbound(&net, 2, unpublished(&net, plan, 2), false);
+    assert!(matches!(
+        process(&mut net, 1, &mut pass, 4, message, NOW),
+        InboxOutcome::Overflowed(_)
+    ));
+    let (sender, share) = take_packet(&mut net, 1);
+    let message = inbound(&net, sender, share, false);
+    assert!(matches!(
+        process(&mut net, 1, &mut pass, 5, message, NOW),
+        InboxOutcome::Held(_)
+    ));
+    engine(&mut net, 1).finish_inbox(pass).unwrap();
+    assert_eq!(engine(&mut net, 1).inbox_cursor().unwrap(), 3);
+
+    let pass = engine(&mut net, 1).begin_inbox().unwrap();
+    assert!(!pass.is_settled(4));
+    assert!(pass.is_settled(5));
+}
+
+#[test]
 fn a_full_quarantine_refuses_whichever_sender_comes_next() {
     let mut net = Net::new(3);
     let plan = shares_in_flight(&mut net, 2, &[7; 32]);
@@ -555,6 +582,17 @@ fn a_message_held_by_an_earlier_version_is_read_from_the_chain_again() {
     ));
     let held = engine(&mut net, 1).quarantine().unwrap();
     assert_eq!(held[0].1.attempts, 1);
+    engine(&mut net, 1).finish_inbox(pass).unwrap();
+
+    let mut store = SecureStore::open(
+        &net.nodes[1].path,
+        MasterKey::from_bytes(net.nodes[1].master).unwrap(),
+    )
+    .unwrap();
+    let left = store
+        .transaction(|tx| tx.list_records("inbox-held"))
+        .unwrap();
+    assert!(left.is_empty(), "the old record must not linger");
 }
 
 /// A request from the owner, taken from the wire, with the share still in flight.
@@ -660,6 +698,34 @@ fn a_request_waiting_for_a_share_lapses_at_its_own_deadline() {
         "{outcomes:?}"
     );
     assert!(engine(&mut net, 1).quarantine().unwrap().is_empty());
+}
+
+#[test]
+fn a_deadline_ends_the_wait_even_when_the_next_retry_is_later() {
+    let mut net = Net::new(3);
+    let plan = shares_in_flight(&mut net, 2, &[7; 32]);
+    let body = request_body(&net, 0, NOW, NOW + 60 * 1000);
+    let packet = request_from(&net, 0, plan, 1, &body);
+    let message = inbound(&net, 0, packet, true);
+    hold(&mut net, 1, 3, message, NOW);
+
+    // Enough tries that the next one falls after the deadline.
+    let deadline = NOW + 60 * 1000;
+    loop {
+        let next = engine(&mut net, 1).quarantine().unwrap()[0].1.next_retry_ms;
+        if next > deadline {
+            break;
+        }
+        retry_pass(&mut net, 1, true, next);
+    }
+    let outcomes = retry_pass(&mut net, 1, true, deadline);
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [InboxOutcome::Rejected(Error::RequestExpired)]
+        ),
+        "{outcomes:?}"
+    );
 }
 
 fn request_body(net: &Net, sender: usize, issued: u64, expires: u64) -> Vec<u8> {
