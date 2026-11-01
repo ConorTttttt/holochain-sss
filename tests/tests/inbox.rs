@@ -341,7 +341,11 @@ async fn request_before_shares(restarting: bool) {
     }
 
     // Now the shares go, and arrive after the request on each chain.
-    net.agents[0].node.poll().await.unwrap();
+    // A guardian that has just restarted may not be reachable at the first attempt.
+    net.agents[0]
+        .poll_until(RETRIED_DELIVERY_WAIT, |report, _| report.unsent == 0)
+        .await
+        .unwrap();
     if restarting {
         net.restart(2).await;
     }
