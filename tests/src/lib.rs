@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use futures::FutureExt;
 use holochain::prelude::{AgentPubKey, DnaFile};
 use holochain::sweettest::{
-    await_consistency, SweetCell, SweetConductor, SweetConductorBatch, SweetConductorHandle,
-    SweetDnaFile, SweetZome,
+    await_consistency, DynSweetRendezvous, SweetCell, SweetConductor, SweetConductorConfig,
+    SweetConductorHandle, SweetDnaFile, SweetLocalRendezvous, SweetZome,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use sss_holochain::sss_native::engine::{Event, PlanRef};
@@ -42,9 +42,13 @@ const STOP_WAIT: Duration = Duration::from_secs(90);
 /// is that the whole process has no database workers left.
 static CONDUCTOR_TESTS: Mutex<()> = Mutex::new(());
 
-/// What a [`Network`] leaves for [`with_conductors`] if it is dropped running,
-/// which is what happens when a test panics.
-static LEFT_RUNNING: Mutex<Vec<Remains>> = Mutex::new(Vec::new());
+/// What every [`Network`] leaves for [`with_conductors`] when it goes, however it
+/// goes. Nothing else may release a conductor or its directory, because that has to
+/// wait for the workers using them.
+static LEFT_BEHIND: Mutex<Vec<Remains>> = Mutex::new(Vec::new());
+
+/// What the last [`with_conductors`] found and did.
+static LAST_CLEANUP: Mutex<Option<Cleanup>> = Mutex::new(None);
 
 /// Calls the `sss` zome through a conductor, as a native sidecar's client would.
 pub struct SweetCaller {
@@ -165,12 +169,43 @@ async fn wait_for_database_workers(wait: Duration) -> usize {
     }
 }
 
-/// Runs `work` on a runtime of its own, then stops every conductor it left running
-/// and returns only once nothing of theirs remains. Each conductor test and the
+/// What [`with_conductors`] found and did, for checking that it did so.
+#[derive(Clone, Debug, Default)]
+pub struct Cleanup {
+    /// Conductors in its care, including any that were never fully set up.
+    pub conductors: usize,
+    /// How many of those were stopped by the end.
+    pub stopped: usize,
+    /// Whether every database directory still existed once the workers had finished,
+    /// or the wait for them had ended.
+    pub directories_intact: bool,
+    /// Directories kept on disk for diagnosis, because cleanup did not complete.
+    pub preserved: Vec<PathBuf>,
+    /// What went wrong. Empty means complete.
+    pub problems: Vec<String>,
+}
+
+/// What the last [`with_conductors`] on this process did.
+pub fn last_cleanup() -> Cleanup {
+    lock(&LAST_CLEANUP).clone().unwrap_or_default()
+}
+
+/// Runs `work` on a runtime of its own, then stops every conductor it created and
+/// returns only once nothing of theirs remains. Each conductor test and the
 /// demonstration run inside this.
 ///
-/// A panic in `work` is raised again afterwards, once cleanup is over. Otherwise
-/// this panics if anything failed to stop within the limits.
+/// The order matters, and each stage is limited by a timeout:
+///
+/// 1. Stop each conductor still running, then its network spaces, then the one
+///    database pool Holochain exposes. See [`stop_conductor`].
+/// 2. Wait for the SQLite workers.
+/// 3. Shut down the runtime.
+/// 4. Release the database directories, or if anything above fell short, keep them
+///    for diagnosis and say where they are.
+///
+/// A panic in `work` is raised again afterwards, once cleanup is over, and cleanup's
+/// own problems are printed. Otherwise this panics if anything failed to stop within
+/// the limits.
 pub fn with_conductors<T>(work: impl Future<Output = T>) -> T {
     with_conductors_within(STOP_WAIT, work)
 }
@@ -184,37 +219,69 @@ pub fn with_conductors_within<T>(wait: Duration, work: impl Future<Output = T>) 
         .enable_all()
         .build()
         .expect("test runtime");
-    let (outcome, problems) = runtime.block_on(async {
+    let (outcome, remains, mut cleanup) = runtime.block_on(async {
         let outcome = AssertUnwindSafe(work).catch_unwind().await;
-        let left = std::mem::take(&mut *lock(&LEFT_RUNNING));
-        let mut problems = Vec::new();
-        for remains in left {
-            problems.extend(stop_conductors(remains.conductors.into_inner(), wait).await);
-        }
-        // A stopped conductor is never freed: its scheduler task and its network
-        // handler each hold it, so its database pools stay open with nothing to
-        // close them from outside. Only pool maintenance does, on this runtime, once
-        // a connection has been idle for 30 seconds. So the runtime must outlive it.
-        let unfinished = wait_for_database_workers(wait).await;
-        if unfinished > 0 {
-            problems.push(format!(
-                "{unfinished} database workers did not finish, holding {:?}",
-                open_databases()
-            ));
-        }
-        (outcome, problems)
+        let (remains, cleanup) = stop_everything(wait).await;
+        (outcome, remains, cleanup)
     });
     runtime.shutdown_timeout(wait);
+    release(remains, &mut cleanup);
+    *lock(&LAST_CLEANUP) = Some(cleanup.clone());
     match outcome {
         Err(panic) => {
-            for problem in &problems {
+            for problem in &cleanup.problems {
                 eprintln!("incomplete shutdown after a failure: {problem}");
             }
             resume_unwind(panic)
         }
         Ok(value) => {
-            assert!(problems.is_empty(), "incomplete shutdown: {problems:?}");
+            assert!(
+                cleanup.problems.is_empty(),
+                "incomplete shutdown: {:?}; kept for diagnosis: {:?}",
+                cleanup.problems,
+                cleanup.preserved
+            );
             value
+        }
+    }
+}
+
+/// Stages 1 and 2 of [`with_conductors`]. Returns everything that must outlive them.
+async fn stop_everything(wait: Duration) -> (Vec<Remains>, Cleanup) {
+    let mut remains = std::mem::take(&mut *lock(&LEFT_BEHIND));
+    let mut cleanup = Cleanup::default();
+    for left in &mut remains {
+        cleanup.problems.append(&mut left.problems);
+        cleanup
+            .problems
+            .extend(stop_conductors(&mut left.conductors, wait).await);
+        cleanup.conductors += left.conductors.len();
+        cleanup.stopped += left
+            .conductors
+            .iter()
+            .filter(|conductor| !conductor.is_running())
+            .count();
+    }
+    // A stopped conductor is never freed: its scheduler task and its network
+    // handler each hold it, so its database pools stay open with nothing to
+    // close them from outside. Only pool maintenance does, on this runtime, once
+    // a connection has been idle for 30 seconds. So the runtime must outlive it.
+    let unfinished = wait_for_database_workers(wait).await;
+    if unfinished > 0 {
+        cleanup.problems.push(format!(
+            "{unfinished} database workers did not finish, holding {:?}",
+            open_databases()
+        ));
+    }
+    cleanup.directories_intact = remains.iter().all(Remains::directories_exist);
+    (remains, cleanup)
+}
+
+/// Stage 4 of [`with_conductors`].
+fn release(remains: Vec<Remains>, cleanup: &mut Cleanup) {
+    if !cleanup.problems.is_empty() {
+        for mut left in remains {
+            cleanup.preserved.append(&mut left.preserve());
         }
     }
 }
@@ -224,9 +291,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Stops each conductor still running. Returns what went wrong.
-async fn stop_conductors(mut conductors: Vec<SweetConductor>, wait: Duration) -> Vec<String> {
+async fn stop_conductors(conductors: &mut [SweetConductor], wait: Duration) -> Vec<String> {
     let mut problems = Vec::new();
-    for conductor in &mut conductors {
+    for conductor in conductors {
         if conductor.is_running() {
             problems.extend(stop_conductor(conductor, wait).await);
         }
@@ -240,7 +307,19 @@ async fn stop_conductors(mut conductors: Vec<SweetConductor>, wait: Duration) ->
 /// the databases, so pool maintenance may never find those connections idle. So
 /// its spaces are removed here. The peer metadata store is the one pool Holochain
 /// exposes, so it is also closed, which refuses any new connection.
+///
+/// The conductor goes first because there is no way to stop its network activity
+/// alone: removing a space from under a running cell only makes the cell fail. A
+/// panic here is reported like any other problem, so that it cannot hide the failure
+/// that cleanup is running after, or leave the other conductors running.
 async fn stop_conductor(conductor: &mut SweetConductor, wait: Duration) -> Vec<String> {
+    AssertUnwindSafe(try_stop_conductor(conductor, wait))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| vec!["stopping a conductor panicked".into()])
+}
+
+async fn try_stop_conductor(conductor: &mut SweetConductor, wait: Duration) -> Vec<String> {
     let mut problems = Vec::new();
     let network = conductor.holochain_p2p().clone();
     let spaces = conductor.get_spaces();
@@ -277,16 +356,39 @@ async fn stop_conductor(conductor: &mut SweetConductor, wait: Duration) -> Vec<S
     problems
 }
 
+/// Everything of a [`Network`] that must outlive the workers using it.
 struct Remains {
-    conductors: SweetConductorBatch,
-    _directory: tempfile::TempDir,
+    conductors: Vec<SweetConductor>,
+    directory: Option<tempfile::TempDir>,
+    problems: Vec<String>,
 }
 
-/// A [`Network`]'s conductors. Taken only when the network stops.
-pub struct Conductors(Option<SweetConductorBatch>);
+impl Remains {
+    fn directories_exist(&self) -> bool {
+        self.directory
+            .iter()
+            .map(tempfile::TempDir::path)
+            .chain(self.conductors.iter().map(SweetConductor::db_path))
+            .all(Path::exists)
+    }
+
+    /// Leaves the directories on disk. Returns where they are.
+    fn preserve(&mut self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self
+            .conductors
+            .iter_mut()
+            .map(|conductor| conductor.persist_dbs().to_path_buf())
+            .collect();
+        paths.extend(self.directory.take().map(tempfile::TempDir::keep));
+        paths
+    }
+}
+
+/// A [`Network`]'s conductors. Taken only when the network goes.
+pub struct Conductors(Option<Vec<SweetConductor>>);
 
 impl Deref for Conductors {
-    type Target = SweetConductorBatch;
+    type Target = Vec<SweetConductor>;
 
     fn deref(&self) -> &Self::Target {
         self.0.as_ref().expect("network has stopped")
@@ -299,90 +401,196 @@ impl DerefMut for Conductors {
     }
 }
 
+/// A point in [`Network::try_start`], with the conductor it concerns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// That conductor has been created.
+    ConductorCreated(usize),
+    /// Every conductor exists and the DNA is not loaded yet.
+    DnaLoad,
+    /// That conductor is about to have the app installed.
+    AppSetup(usize),
+    /// That conductor's agent is about to publish its key.
+    KeyRegistration(usize),
+    /// Everything is set up, and the network is about to settle.
+    NetworkSettle,
+}
+
+/// A failure to inject into [`Network::try_start`].
+#[derive(Clone, Copy, Debug)]
+pub enum StartupFault {
+    /// Return an error at this point.
+    Fail(Stage),
+    /// Panic at this point.
+    Panic(Stage),
+}
+
+/// Why a [`Network`] did not start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupError(pub String);
+
+impl fmt::Display for StartupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "network failed to start: {}", self.0)
+    }
+}
+
+impl std::error::Error for StartupError {}
+
+fn startup_error(step: &str, error: impl fmt::Display) -> StartupError {
+    StartupError(format!("{step}: {error}"))
+}
+
+fn reach(stage: Stage, fault: Option<StartupFault>) -> Result<(), StartupError> {
+    match fault {
+        Some(StartupFault::Fail(at)) if at == stage => {
+            Err(StartupError(format!("injected failure at {stage:?}")))
+        }
+        Some(StartupFault::Panic(at)) if at == stage => panic!("injected panic at {stage:?}"),
+        _ => Ok(()),
+    }
+}
+
 /// `count` agents on `count` separate conductors, with published encryption keys.
+///
+/// A network owns each conductor from the moment it exists. However it goes, by
+/// [`Network::shutdown`], by failing to start, or by a panic, it leaves them to
+/// [`with_conductors`], which alone can wait for what they leave running.
 pub struct Network {
     /// Conductors, owned here so that a test can shut one down.
     pub conductors: Conductors,
     /// One agent per conductor.
     pub agents: Vec<Agent>,
     directory: Option<tempfile::TempDir>,
+    rendezvous: DynSweetRendezvous,
+    problems: Vec<String>,
 }
 
 impl Drop for Network {
     fn drop(&mut self) {
+        // Nodes and cells hold conductor handles and database connections.
+        self.agents.clear();
         // `SweetConductor`'s own `Drop` only spawns a shutdown that nothing awaits.
-        if let (Some(conductors), Some(directory)) =
-            (self.conductors.0.take(), self.directory.take())
-        {
-            self.agents.clear();
-            lock(&LEFT_RUNNING).push(Remains {
-                conductors,
-                _directory: directory,
-            });
-        }
+        lock(&LEFT_BEHIND).push(Remains {
+            conductors: self.conductors.0.take().unwrap_or_default(),
+            directory: self.directory.take(),
+            problems: std::mem::take(&mut self.problems),
+        });
     }
 }
 
 impl Network {
     /// Starts the network and waits for key bindings to propagate.
     pub async fn start(count: usize, app_name: &str) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let mut conductors = SweetConductorBatch::standard(count).await;
-        let dna = load_dna().await;
-        let apps = conductors.setup_app(app_name, &[dna]).await.unwrap();
-        let cells = apps.cells_flattened();
-
-        let mut agents = Vec::with_capacity(count);
-        for (index, cell) in cells.into_iter().enumerate() {
-            let agent_directory = directory.path().join(format!("agent-{index}"));
-            std::fs::create_dir(&agent_directory).unwrap();
-            let store_path = agent_directory.join("sss.sqlite");
-            let master_key = *sss_holochain::sss_native::generate_key();
-            let store =
-                SecureStore::open(&store_path, MasterKey::from_bytes(master_key).unwrap()).unwrap();
-            let conductor: &SweetConductor = conductors.get(index).unwrap();
-            let caller = SweetCaller {
-                conductor: conductor.sweet_handle(),
-                zome: cell.zome("sss"),
-            };
-            let mut node = SssNode::open(caller, store).await.unwrap();
-            node.ensure_key_registered().await.unwrap();
-            let agent_id = node.agent().clone();
-            agents.push(Agent {
-                cell,
-                node,
-                agent_id,
-                store_path,
-                master_key,
-            });
+        match Self::try_start(count, app_name, None).await {
+            Ok(network) => network,
+            Err(error) => panic!("{error}"),
         }
-        let network = Self {
-            conductors: Conductors(Some(conductors)),
-            agents,
-            directory: Some(directory),
-        };
+    }
+
+    /// [`Network::start`], reporting failure. `fault` injects one, to test what
+    /// happens to whatever had been set up by then.
+    pub async fn try_start(
+        count: usize,
+        app_name: &str,
+        fault: Option<StartupFault>,
+    ) -> Result<Self, StartupError> {
+        let mut network = Self::empty().await?;
+        for index in 0..count {
+            network.add_conductor().await;
+            reach(Stage::ConductorCreated(index), fault)?;
+        }
+        reach(Stage::DnaLoad, fault)?;
+        let dna = load_dna().await;
+        let mut cells = Vec::with_capacity(count);
+        for index in 0..count {
+            reach(Stage::AppSetup(index), fault)?;
+            let app = network.conductors[index]
+                .setup_app(app_name, [&dna])
+                .await
+                .map_err(|error| startup_error("app setup", error))?;
+            cells.extend(app.into_cells());
+        }
+        for (index, cell) in cells.into_iter().enumerate() {
+            reach(Stage::KeyRegistration(index), fault)?;
+            network.add_agent(index, cell).await?;
+        }
+        reach(Stage::NetworkSettle, fault)?;
         network.settle().await;
+        Ok(network)
+    }
+
+    /// `count` conductors with nothing installed, for a test to set up itself.
+    pub async fn bare(count: usize) -> Self {
+        let mut network = Self::empty().await.unwrap();
+        for _ in 0..count {
+            network.add_conductor().await;
+        }
         network
     }
 
-    /// Takes charge of conductors a test set up itself, so that they stop with it.
-    pub fn adopt(conductors: SweetConductorBatch) -> Self {
-        Self {
-            conductors: Conductors(Some(conductors)),
+    async fn empty() -> Result<Self, StartupError> {
+        Ok(Self {
+            conductors: Conductors(Some(Vec::new())),
             agents: Vec::new(),
-            directory: Some(tempfile::tempdir().unwrap()),
-        }
+            directory: Some(
+                tempfile::tempdir().map_err(|error| startup_error("directory", error))?,
+            ),
+            rendezvous: SweetLocalRendezvous::new().await,
+            problems: Vec::new(),
+        })
+    }
+
+    async fn add_conductor(&mut self) {
+        let conductor = SweetConductor::from_config_rendezvous(
+            SweetConductorConfig::rendezvous(true),
+            self.rendezvous.clone(),
+        )
+        .await;
+        self.conductors.push(conductor);
+    }
+
+    async fn add_agent(&mut self, index: usize, cell: SweetCell) -> Result<(), StartupError> {
+        let directory = self.directory.as_ref().expect("network has stopped");
+        let agent_directory = directory.path().join(format!("agent-{index}"));
+        std::fs::create_dir(&agent_directory)
+            .map_err(|error| startup_error("agent directory", error))?;
+        let store_path = agent_directory.join("sss.sqlite");
+        let master_key = *sss_holochain::sss_native::generate_key();
+        let key = MasterKey::from_bytes(master_key)
+            .map_err(|error| startup_error("master key", error))?;
+        let store =
+            SecureStore::open(&store_path, key).map_err(|error| startup_error("store", error))?;
+        let caller = SweetCaller {
+            conductor: self.conductors[index].sweet_handle(),
+            zome: cell.zome("sss"),
+        };
+        let mut node = SssNode::open(caller, store)
+            .await
+            .map_err(|error| startup_error("node", error))?;
+        node.ensure_key_registered()
+            .await
+            .map_err(|error| startup_error("key registration", error))?;
+        let agent_id = node.agent().clone();
+        self.agents.push(Agent {
+            cell,
+            node,
+            agent_id,
+            store_path,
+            master_key,
+        });
+        Ok(())
     }
 
     /// Stops every conductor, waiting for each. [`with_conductors`] then finishes
-    /// the job, because Holochain's shutdown does not release a conductor. Anything
-    /// else holding a cell or handle must be dropped first.
+    /// the job, because Holochain's shutdown does not release a conductor, and it
+    /// reports anything that went wrong here. Anything else holding a cell or handle
+    /// must be dropped first.
     pub async fn shutdown(mut self) {
         // Nodes and cells hold conductor handles and database connections.
         self.agents.clear();
-        let conductors = self.conductors.0.take().expect("network has stopped");
-        let problems = stop_conductors(conductors.into_inner(), STOP_WAIT).await;
-        assert!(problems.is_empty(), "incomplete shutdown: {problems:?}");
+        let problems = stop_conductors(&mut self.conductors, STOP_WAIT).await;
+        self.problems.extend(problems);
     }
 
     /// Waits for every listed agent's DHT view to converge.

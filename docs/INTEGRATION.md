@@ -94,6 +94,8 @@ rotate whatever it protects. If a guardian is removed for cause, share a *new* k
 | `distribute_shares` failed after the split | Do not call it again. Call `commit_plan`, then `poll`. |
 | Too few guardians respond | Keep polling until the request expires, then ask again. |
 | `rejected` lists a guardian | Its share failed verification. It counts as absent, so replace it in a new epoch. |
+| `deferred` stays above zero | `quarantine()` says what each message waits for. A key binding may be slow, or may never come. |
+| `overflowed` is not empty | Quarantine is full. `discard_quarantined` clears what should not be there. Nothing is lost meanwhile. |
 | Requester restarted mid-recovery | The session is gone by design. Start a new request. |
 
 ## Test against the real thing
@@ -101,7 +103,10 @@ rotate whatever it protects. If a guardian is removed for cause, share a *new* k
 `sss-integration` is a harness you can reuse. `Network::start(n, name)` runs `n`
 agents on `n` conductors, and `take_offline`, `restart` and `lose_native_state`
 produce the failures that matter. Simulated networks cannot show you what eventual
-consistency will do.
+consistency will do. Run it inside `with_conductors`, which owns every conductor from
+creation, stops them however the work ended, and releases their directories only
+after their SQLite workers have finished. If they do not finish, it fails and leaves
+the directories on disk, saying where. `Network::try_start` injects startup failures.
 
 ## Building
 

@@ -352,7 +352,7 @@ fn integrity_rejects_forged_public_records() {
 fn the_inbound_grant_exposes_only_receive_sealed() {
     with_conductors(async {
         // Two agents on one conductor, so that the test can call as the other agent.
-        let mut net = Network::adopt(holochain::sweettest::SweetConductorBatch::standard(1).await);
+        let mut net = Network::bare(1).await;
         let conductor = &mut net.conductors[0];
         let dna = sss_integration::load_dna().await;
         let apps = conductor.setup_apps("sss-cap", 2, [&dna]).await.unwrap();
