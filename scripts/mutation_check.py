@@ -174,7 +174,18 @@ MUTATIONS = [
      "if !known.iter().any(|seen| seen.action == binding.action) {",
      "if !known.iter().any(|seen| seen.public_key == binding.public_key) {"),
     ("found bindings do not wake their messages", f"{ADAPTER}/lib.rs",
-     "Some(true) => self.engine.bindings_found(&sender),", "Some(true) => {}"),
+     "self.engine.bindings_found(&sender);", "let _ = &sender;"),
+    ("failed binding lookup repeated every poll", f"{ADAPTER}/lib.rs",
+     "if self.look_up_bindings(&sender).await == Some(true) {",
+     "let found = self.look_up_bindings(&sender).await;\n"
+     "                if found.is_none() {\n"
+     "                    self.stale_bindings.insert(sender.clone());\n"
+     "                }\n"
+     "                if found == Some(true) {"),
+    ("binding looked up for a discarded message", f"{ADAPTER}/lib.rs",
+     "if !waiting.contains(&sender) {", "if false {"),
+    ("binding looked up for a lapsed message", f"{ADAPTER}/lib.rs",
+     "&& entry.deadline_ms.is_none_or(|deadline| deadline > now_ms)", ""),
     ("unsent counts failed attempts", f"{ADAPTER}/lib.rs",
      "report.unsent = self.engine.pending_outbound(self::now_ms())?.len();",
      "report.unsent = report.deliveries.iter().filter(|attempt| attempt.error.is_some()).count();"),

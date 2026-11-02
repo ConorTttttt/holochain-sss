@@ -177,8 +177,9 @@ pub struct SssNode<C> {
     /// Every binding seen for each agent. Bindings are never deleted, so what has
     /// been seen stays valid, and nothing seen is dropped by a later lookup.
     binding_cache: BTreeMap<AgentId, Vec<KeyBindingRecord>>,
-    /// Agents with a message waiting for a binding it cites, which the cache does
-    /// not hold. Looked up again at the start of the next poll.
+    /// Agents with a message just held for a binding it cites, which the cache does
+    /// not hold. Looked up once at the start of the next poll, if the message still
+    /// waits. Each retry that holds it again adds the agent again.
     stale_bindings: BTreeSet<AgentId>,
 }
 
@@ -525,14 +526,28 @@ impl<C: ZomeCaller> SssNode<C> {
         let mut report = PollReport::default();
         report.sent += self.flush(&mut report.deliveries).await?.0;
 
+        // Each hold asks once. A failed lookup is not repeated until a retry on the
+        // quarantine's schedule holds the message again, and no one is asked for a
+        // message that has lapsed or been discarded.
         let mut asked = BTreeSet::new();
-        for sender in std::mem::take(&mut self.stale_bindings) {
-            asked.insert(sender.clone());
-            match self.look_up_bindings(&sender).await {
-                Some(true) => self.engine.bindings_found(&sender),
-                Some(false) => {}
-                None => {
-                    self.stale_bindings.insert(sender);
+        if !self.stale_bindings.is_empty() {
+            let waiting: BTreeSet<AgentId> = self
+                .engine
+                .quarantine()?
+                .into_iter()
+                .filter(|(_, entry)| {
+                    entry.wait == Wait::SenderKey
+                        && entry.deadline_ms.is_none_or(|deadline| deadline > now_ms)
+                })
+                .map(|(_, entry)| entry.sender)
+                .collect();
+            for sender in std::mem::take(&mut self.stale_bindings) {
+                if !waiting.contains(&sender) {
+                    continue;
+                }
+                asked.insert(sender.clone());
+                if self.look_up_bindings(&sender).await == Some(true) {
+                    self.engine.bindings_found(&sender);
                 }
             }
         }

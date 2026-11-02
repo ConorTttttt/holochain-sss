@@ -40,8 +40,10 @@ struct World {
     failing_deliveries: usize,
     /// This many inbox reads fail.
     failing_reads: usize,
-    /// Reads of `get_encryption_keys`.
+    /// Reads of `get_encryption_keys`, failed or not.
     key_lookups: usize,
+    /// Every read of `get_encryption_keys` fails.
+    failing_lookups: bool,
     actions: u8,
     sequence: u32,
 }
@@ -67,6 +69,9 @@ impl Host {
             "whoami" => Ok(to_value(&self.agent).unwrap()),
             "get_encryption_keys" => {
                 world.key_lookups += 1;
+                if world.failing_lookups {
+                    return fail("no peer holds the agent's activity");
+                }
                 let agent: AgentId = from_value(input).unwrap();
                 Ok(to_value(world.bindings.get(&agent).cloned().unwrap_or_default()).unwrap())
             }
@@ -714,4 +719,163 @@ async fn a_request_citing_a_binding_that_is_not_its_own_is_never_acted_on() {
         .all(|event| !matches!(event, Event::RecoveryRequested(_))));
     assert_eq!(report.deferred, 0, "{report:?}");
     assert!(scene.nodes[1].pending_approvals().unwrap().is_empty());
+}
+
+fn key_lookups(scene: &Scene) -> usize {
+    scene.world.borrow().key_lookups
+}
+
+/// Has the owner publish a second binding of its key, which guardian 1 has not
+/// seen, and makes every binding lookup fail. Guardian 1 can then open the owner's
+/// messages, but cannot find the binding a request cites.
+async fn unseen_binding_unreachable(scene: &mut Scene) -> (PlanRef, KeyBindingRecord) {
+    let plan = enrolled(scene, generate_key().as_slice()).await;
+    let second = bind_again(scene, 0, None);
+    scene.world.borrow_mut().failing_lookups = true;
+    (plan, second)
+}
+
+#[tokio::test]
+async fn a_failed_binding_lookup_waits_for_a_retry_and_ends_with_the_request() {
+    let mut scene = Scene::new(2).await;
+    let (plan, second) = unseen_binding_unreachable(&mut scene).await;
+    let ttl = 2 * 60 * 1000;
+    let (_, report) = request_citing(&mut scene, plan, &second.action, ttl).await;
+    assert_eq!(report.deferred, 1, "{report:?}");
+    let start = now();
+    scene.world.borrow_mut().key_lookups = 0;
+
+    // Held, the request has its sender looked up once. Until it is tried again on
+    // its schedule, a failure is not repeated.
+    for step in 1..=5 {
+        scene.nodes[1].poll_at(start + step).await.unwrap();
+    }
+    assert_eq!(key_lookups(&scene), 1);
+
+    // Each retry asks once more, so the schedule bounds the lookups.
+    let mut time = start;
+    let mut expired = false;
+    while time < start + ttl + 10_000 {
+        time += 1000;
+        let report = scene.nodes[1].poll_at(time).await.unwrap();
+        expired |= matches!(report.rejected.as_slice(), [(_, Error::RequestExpired)]);
+    }
+    assert!(expired);
+    assert!(key_lookups(&scene) <= 10, "{}", key_lookups(&scene));
+    assert!(scene.nodes[1].quarantine().unwrap().is_empty());
+
+    // Lapsed, it costs nothing more.
+    scene.world.borrow_mut().key_lookups = 0;
+    for _ in 0..20 {
+        time += HOUR_MS;
+        scene.nodes[1].poll_at(time).await.unwrap();
+    }
+    assert_eq!(key_lookups(&scene), 0);
+}
+
+#[tokio::test]
+async fn a_request_past_its_deadline_has_no_binding_looked_up() {
+    let mut scene = Scene::new(2).await;
+    let (plan, second) = unseen_binding_unreachable(&mut scene).await;
+    let ttl = 2 * 60 * 1000;
+    let (_, report) = request_citing(&mut scene, plan, &second.action, ttl).await;
+    assert_eq!(report.deferred, 1, "{report:?}");
+    scene.world.borrow_mut().key_lookups = 0;
+
+    // Its sender was to be looked up at this poll, but it has lapsed: it is judged,
+    // and no one is asked.
+    let report = scene.nodes[1].poll_at(now() + ttl).await.unwrap();
+    assert!(
+        matches!(report.rejected.as_slice(), [(_, Error::RequestExpired)]),
+        "{report:?}"
+    );
+    assert_eq!(key_lookups(&scene), 0);
+}
+
+#[tokio::test]
+async fn waiting_requests_share_binding_lookups_which_end_with_the_last_discarded() {
+    let mut scene = Scene::new(2).await;
+    let (plan, second) = unseen_binding_unreachable(&mut scene).await;
+    scene.nodes[0]
+        .engine()
+        .set_key_binding(&second.action)
+        .unwrap();
+    for _ in 0..2 {
+        scene.nodes[0]
+            .request_recovery(plan.plan_id, HOUR_MS)
+            .await
+            .unwrap();
+    }
+    let report = scene.nodes[1].poll().await.unwrap();
+    assert_eq!(report.deferred, 2, "{report:?}");
+    let start = now();
+    scene.world.borrow_mut().key_lookups = 0;
+
+    // Two requests from one sender: one lookup, not repeated.
+    for step in 1..=3 {
+        scene.nodes[1].poll_at(start + step).await.unwrap();
+    }
+    assert_eq!(key_lookups(&scene), 1);
+
+    // Both are retried and held again, and one is discarded. The other still waits,
+    // so its sender is looked up.
+    scene.nodes[1].poll_at(start + 5000).await.unwrap();
+    let held = scene.nodes[1].quarantine().unwrap();
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert!(scene.nodes[1].discard_quarantined(held[0].0).unwrap());
+    scene.nodes[1].poll_at(start + 5001).await.unwrap();
+    assert_eq!(key_lookups(&scene), 2);
+
+    // The other is retried and held again, then discarded: no lookup follows.
+    scene.nodes[1].poll_at(start + 20_000).await.unwrap();
+    let held = scene.nodes[1].quarantine().unwrap();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].1.attempts >= 3, "{:?}", held[0].1);
+    assert!(scene.nodes[1].discard_quarantined(held[0].0).unwrap());
+    for step in 1..=10 {
+        scene.nodes[1].poll_at(start + 20_000 + step).await.unwrap();
+    }
+    assert_eq!(key_lookups(&scene), 2);
+}
+
+#[tokio::test]
+async fn a_request_whose_binding_lookups_failed_is_acted_on_once_they_succeed() {
+    let mut scene = Scene::new(2).await;
+    let secret = generate_key().to_vec();
+    let plan = enrolled(&mut scene, &secret).await;
+    let second = bind_again(&scene, 0, None);
+    scene.world.borrow_mut().failing_lookups = true;
+    let (request, report) = request_citing(&mut scene, plan, &second.action, HOUR_MS).await;
+    assert_eq!(report.deferred, 1, "{report:?}");
+    let start = now();
+    scene.nodes[1].poll_at(start + 1).await.unwrap();
+
+    // The DHT recovers between retries: nothing asks until the next one.
+    scene.world.borrow_mut().failing_lookups = false;
+    scene.world.borrow_mut().key_lookups = 0;
+    let report = scene.nodes[1].poll_at(start + 2).await.unwrap();
+    assert_eq!(report.deferred, 1, "{report:?}");
+    assert_eq!(key_lookups(&scene), 0);
+
+    // The retry holds it again, the next poll finds the binding, and that wakes it.
+    let report = scene.nodes[1].poll_at(start + 1000).await.unwrap();
+    assert_eq!(report.deferred, 1, "{report:?}");
+    let report = scene.nodes[1].poll_at(start + 1001).await.unwrap();
+    assert!(requested(&report, request), "{report:?}");
+    assert_eq!(report.deferred, 0, "{report:?}");
+
+    // The other guardian, which never had a failure, and recovery completes.
+    let report = scene.nodes[2].poll().await.unwrap();
+    assert_eq!(report.deferred, 1, "{report:?}");
+    let report = scene.nodes[2].poll().await.unwrap();
+    assert!(requested(&report, request), "{report:?}");
+    for index in [1, 2] {
+        scene.nodes[index]
+            .approve_recovery_request(request)
+            .await
+            .unwrap();
+    }
+    scene.nodes[0].poll().await.unwrap();
+    let recovered = scene.nodes[0].complete_recovery(&request).unwrap();
+    assert_eq!(recovered.as_slice(), secret.as_slice());
 }
