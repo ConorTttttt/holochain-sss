@@ -4,7 +4,7 @@ Review of `cargo audit` against `Cargo.lock`, for v0.1.0. `scripts/check-advisor
 fails on any finding not listed here and on any listed here that no longer applies,
 so a new advisory cannot pass unreviewed. Listing one here does not suppress it.
 
-**Summary.** 12 vulnerabilities and 18 warnings, none in `sss-core`, `sss-protocol`,
+**Summary.** 13 vulnerabilities and 18 warnings, none in `sss-core`, `sss-protocol`,
 `sss-native`, `sss-holochain` or either zome. All are inherited from the Holochain
 0.7.1 stack. No fix is available from this workspace without changing that target.
 None blocks an **experimental** release. Several would matter to a real deployment.
@@ -26,6 +26,7 @@ deployment's exposure comes from the `holochain` it runs, and must be checked th
 | RUSTSEC-2026-0367 | `zip` 8.6.0 | SUID/SGID bits preserved on extraction | 9.0.0 | Build dependency of `libsodium-sys-stable` | Not linked into Linux binaries. See below |
 | RUSTSEC-2026-0368 | `zip` 8.6.0 | `extract` follows attacker-chosen symlinks | 9.0.0 | As above | As above |
 | RUSTSEC-2026-0369 | `zip` 8.6.0 | Permissions applied through symlinks | 9.0.0 | As above | As above |
+| RUSTSEC-2026-0429 | `zip` 8.6.0 | `ZipArchive::extract` aborts the process (allocation failure, not a catchable panic) on a symlink entry with a large declared size. Denial of service only | 9.0.0 | As above | As above |
 | RUSTSEC-2026-0391 | `zstd` 0.13.3 | Data from an abandoned stream leaks into the next | 0.14.3 | Through `zip` only | As above |
 | RUSTSEC-2026-0398 | `zstd-safe` 7.3.0 | `Seekable::decompress` sets a length beyond capacity | 8.2.0 | Through `zip` only | As above |
 | RUSTSEC-2026-0403 | `zstd-safe` 7.3.0 | Uninitialized memory on failed legacy decompression | 8.2.0 | Through `zip` only | As above |
@@ -42,6 +43,14 @@ deployment. Mitigation is to move to a Holochain release that lifts the pin.
 Windows archives, and `holochain_metrics` depends on it only under `cfg(windows)`.
 There, `holochain_metrics` extracts a downloaded InfluxDB archive. A Windows deployment
 needs its own review; this project is built and tested on Linux only.
+
+RUSTSEC-2026-0429 is **not fixed**. It is an accepted risk for controlled private
+experimentation. `ZipArchive::extract` sizes a symlink-target buffer from the declared
+entry size, so one small crafted archive aborts the process. It is a denial of service
+with no memory unsafety or disclosure. On Linux, `zip` is reached only as a build
+dependency of `libsodium-sys-stable`, whose build script calls `extract` only for its
+MSVC archive, on Windows targets, after a source build fails. The fix is in `zip`
+9.0.0, which needs `libsodium-sys-stable` to move.
 
 ## Warnings
 
