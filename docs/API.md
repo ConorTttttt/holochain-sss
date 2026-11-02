@@ -280,8 +280,19 @@ each message. `handle_inbound` handles one message and leaves its failures to yo
 `Error::disposition` classifies them. Do not skip a message on any error but
 `Disposition::Reject`: the sender has already let go of it.
 
-`sender` must come from an authenticated source, and `sender_binding` from a
-record that `sender` signed. `Engine` has no other way to tell who it talks to.
+`sender` must come from an authenticated source, and `sender_bindings` must be
+every key binding found for `sender`, each from a record that `sender` signed.
+`Engine` has no other way to tell who it talks to. Pass them all, even several for
+one key: a recovery request authenticates only under the exact binding it cites. A
+message held for a binding not yet seen (`Wait::SenderKey`) is retried at its own
+schedule; call `Engine::bindings_found` after finding new bindings of a sender to
+have the next pass try it at once.
+
+`process_inbox` returns `Err` only if it could not start. A failure of this node at
+any later point, including after the message took effect, is
+`InboxOutcome::Stopped`: end the pass there, call `finish_inbox`, and poll again
+later. What took effect is then found to be a duplicate, and anything it made due
+stays due, through a restart too (`Quarantined::woken`).
 
 Other modules: `channel::ChannelKey` (seal and open), `store::SecureStore`
 (transactional encrypted storage), `keys::{MasterKey, MasterKeySource}`, and

@@ -38,10 +38,33 @@ package version.
   `InboxOutcome::Abandoned`, `PollReport.abandoned` and `Disposition::Reorder` are gone.
   A share ahead of a guardian's decision is now held, not refused, and only if valid.
 - `core-identity.py` could poll for ever on a core that kept growing.
+- A recovery request waiting for its share could miss being woken and lapse, if
+  recording that the share's message was finished failed after the share was
+  stored, or if the request's own retry met a local failure. Waking is now recorded
+  in the transaction that stores the share or invitation, and is cleared only by
+  trying the message. A settlement failure is now `InboxOutcome::Stopped`, not an
+  `Err` that ended the poll. **Storage:** `Quarantined` gains `woken`, read as false
+  from existing stores.
+- A guardian could refuse a valid recovery request if the requester had published
+  two bindings of the same key: `SssNode` kept one per key. It now keeps every
+  binding, and a request is authenticated against exactly the one it cites. A
+  request citing a binding not yet seen waits for it until the request's deadline,
+  instead of being refused at once. **Breaking:** `Inbound.sender_binding:
+  Option<_>` is now `sender_bindings: Vec<_>`.
+- A share for a plan not yet heard of could wait indefinitely however malformed.
+  Everything checkable without the invitation is now checked first.
+- The conductor harness let a conductor that failed inside Holochain's constructor
+  take its database directory with it while its databases were still open. The
+  harness now owns the directory before construction, and waits for every file in
+  it to close before releasing it.
+- `core-identity.py` accepted a core whose identity notes were whole but whose
+  later segments were missing. A core now counts as written only once every byte
+  its ELF headers declare is present.
 
 ### Added
 
 - `Error::OutboxFull`, `Disposition`, and `PollReport`'s `overflowed` and `stalled`.
+- `Engine::bindings_found` and `Quarantined::woken`.
 - `Engine::{begin_inbox, process_inbox, due_messages, finish_inbox, set_outbox_limit}`.
 - Quarantine: `Error::Awaiting`, `Wait`, `Quarantined`, `InboxOutcome::{Held, Overflowed}`,
   `Engine::{quarantine, retry_quarantine, discard_quarantined, set_quarantine_limits}`

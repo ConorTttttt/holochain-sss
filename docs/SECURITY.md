@@ -151,7 +151,13 @@ The threshold and the authorization policy are separate. Possession of enough
 valid shares reconstructs the key regardless of any workflow. The policy governs
 only whether an honest guardian releases its share:
 
-1. The request is sealed by a key bound to an agent in the manifest's requesters.
+1. The request is sealed by a key bound to an agent in the manifest's requesters,
+   and cites exactly the binding action it was sealed under: one authored by that
+   agent, for that key. An agent may publish several bindings, even of one key,
+   and each is checked as itself. Bindings cannot be deleted or revoked, so a
+   binding superseded by a rotation still authenticates its own key; the changed
+   key is what `requester_key_changed` shows for the owner. A request citing a
+   binding not yet seen waits for it, but only until the request's own deadline.
 2. It names this plan's digest and epoch, and is unexpired.
 3. A human approves it, seeing `requester_key_changed` if the owner's key differs.
 
@@ -170,6 +176,18 @@ messages then stay unread on the chain, are reported as `overflowed`, and block
 neither later messages nor one another, but they do not take effect until an operator
 discards what is filling quarantine. Each overflowing message makes the cursor stay
 behind it, so polls reread that stretch of the inbox, which the inbox quotas bound.
+
+What can be refused without local state is refused before anything waits. A share
+for a plan this guardian has not heard of waits for the invitation, without a
+deadline, only if it is coherent: its manifest names the sender as owner and this
+guardian with its own key, its plan matches the manifest, and the share verifies
+against the plan. Coherent is not genuine. An agent with a published binding can
+still build a plan of its own naming this guardian and make it wait, within the
+per-sender bound above. A recovery request always has a deadline.
+
+Anything a message waits for that arrives by a message of its own, an invitation or
+a share, marks the waiting messages due in the same transaction that stores it, so
+no local failure or crash after that can leave them on their retry schedule.
 
 ## Inbox grant
 
@@ -279,7 +297,7 @@ issue, so treat this as open.
 
 ## Test coverage of these claims
 
-`scripts/mutation-check.sh` disables 58 individual checks in `sss-core`,
+`scripts/mutation-check.sh` disables 80 individual checks in `sss-core`,
 `sss-native` and `SssNode`'s report, one at a time, and confirms a test fails each
 time. An early run left
 nine alive, which is how several of the tests named above came to exist. Checks in
