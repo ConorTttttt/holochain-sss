@@ -3,15 +3,15 @@
 //! Alone in its test binary, because thread counts are per process. These tests
 //! also take turns with each other, for the checks after `with_conductors` returns.
 
-use std::panic::catch_unwind;
-use std::path::PathBuf;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use sss_integration::{
-    database_threads, last_cleanup, with_conductors, with_conductors_within, Network, Stage,
-    StartupError, StartupFault,
+    database_threads, last_cleanup, open_files_under, with_conductors, with_conductors_within,
+    Network, Stage, StartupError, StartupFault,
 };
 
 static TURN: Mutex<()> = Mutex::new(());
@@ -229,4 +229,186 @@ fn a_worker_that_has_not_finished_is_a_failure_with_no_files_open() {
     );
     drop(finish);
     worker.join().unwrap().unwrap_err();
+}
+
+/// What was open in a conductor's database directory at a panic, and whether the
+/// directory was there.
+#[derive(Debug)]
+struct AtPanic {
+    open: Vec<PathBuf>,
+    directory_exists: bool,
+}
+
+/// Runs `work`, noting at each panic what of conductor `at`'s databases was open.
+/// The panic Holochain raises inside its constructor is the moment in question.
+fn watching_panics<T>(at: usize, work: impl FnOnce() -> T) -> (T, Vec<AtPanic>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hook_seen = seen.clone();
+    let previous = Arc::new(std::panic::take_hook());
+    let chained = previous.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let suffix = format!("conductor-{at}");
+        let descriptors = std::fs::read_dir("/proc/self/fd")
+            .into_iter()
+            .flatten()
+            .flatten();
+        let mut directories: Vec<PathBuf> = descriptors
+            .filter_map(|descriptor| std::fs::read_link(descriptor.path()).ok())
+            .filter_map(|target| {
+                target
+                    .ancestors()
+                    .find(|ancestor| ancestor.ends_with(&suffix))
+                    .map(Path::to_path_buf)
+            })
+            .collect();
+        directories.dedup();
+        hook_seen.lock().unwrap().push(AtPanic {
+            open: open_files_under(&directories),
+            directory_exists: directories.iter().all(|directory| directory.exists()),
+        });
+        chained(info);
+    }));
+    let outcome = catch_unwind(AssertUnwindSafe(work));
+    drop(std::panic::take_hook());
+    std::panic::set_hook(Box::new(move |info| previous(info)));
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    match outcome {
+        Ok(value) => (value, seen),
+        Err(panic) => resume_unwind(panic),
+    }
+}
+
+/// The positive control: Holochain's constructor failed with databases of this
+/// conductor open, in the directory this network owns, so the failure fell in the
+/// interval that a wrapper around the finished conductor could not protect. A count
+/// of worker threads cannot show this: the databases a constructor opens have none.
+fn assert_failed_with_databases_open(seen: &[AtPanic]) {
+    assert!(
+        seen.iter()
+            .any(|panic| !panic.open.is_empty() && panic.directory_exists),
+        "the constructor must have failed with a database open: {seen:?}"
+    );
+}
+
+/// A start that fails inside Holochain's construction of conductor `at`.
+async fn construction_fails(count: usize, at: usize) -> StartupError {
+    Network::try_start(
+        count,
+        "sss-construction",
+        Some(StartupFault::Fail(Stage::ConductorConstruction(at))),
+    )
+    .await
+    .err()
+    .expect("the failure inside the constructor must surface")
+}
+
+fn assert_construction_failure(error: &StartupError) {
+    assert!(
+        error.0.starts_with("conductor construction: "),
+        "the original failure must be the one reported: {error}"
+    );
+}
+
+#[test]
+fn a_conductor_failing_inside_its_constructor_keeps_its_databases_until_they_close() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (error, seen) = watching_panics(0, || with_conductors(construction_fails(1, 0)));
+    assert_construction_failure(&error);
+    assert_failed_with_databases_open(&seen);
+    assert_eq!(database_threads(), 0);
+    assert_complete(1);
+}
+
+#[test]
+fn a_network_failing_inside_its_last_conductor_constructor_stops_the_others() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (error, seen) = watching_panics(2, || with_conductors(construction_fails(3, 2)));
+    assert_construction_failure(&error);
+    assert_failed_with_databases_open(&seen);
+    assert_eq!(database_threads(), 0);
+    assert_complete(3);
+}
+
+#[test]
+fn a_panic_inside_a_conductor_constructor_keeps_its_databases_until_they_close() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (failure, seen) = watching_panics(1, || {
+        catch_unwind(|| {
+            with_conductors(async {
+                let _ = Network::try_start(
+                    2,
+                    "sss-construction-panic",
+                    Some(StartupFault::Panic(Stage::ConductorConstruction(1))),
+                )
+                .await;
+            })
+        })
+        .expect_err("Holochain's own panic must reach the caller")
+    });
+    assert_eq!(
+        message(failure),
+        "injected panic inside conductor construction"
+    );
+    assert_failed_with_databases_open(&seen);
+    assert_eq!(database_threads(), 0);
+    assert_complete(2);
+}
+
+/// As above, with a worker that does not finish: the databases are kept for it and
+/// for diagnosis, and both failures are reported.
+#[test]
+fn a_constructor_failure_whose_cleanup_cannot_finish_keeps_everything_and_says_so() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (finish, finished) = mpsc::channel::<()>();
+    let (running, started) = mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("sqlx-sqlite-held".into())
+        .spawn(move || {
+            running.send(()).unwrap();
+            finished.recv()
+        })
+        .unwrap();
+    started.recv().unwrap();
+    let failure = catch_unwind(|| {
+        with_conductors_within(Duration::from_secs(75), async {
+            let error = construction_fails(1, 0).await;
+            panic!("{error}");
+        })
+    })
+    .expect_err("the failure must reach the caller");
+    assert!(
+        message(failure).contains("conductor construction: "),
+        "the original failure must be the one raised"
+    );
+    let cleanup = last_cleanup();
+    assert!(
+        cleanup
+            .problems
+            .iter()
+            .any(|problem| problem.contains("1 database workers did not finish")),
+        "{cleanup:?}"
+    );
+    assert!(cleanup.directories_intact, "{cleanup:?}");
+    assert!(!cleanup.preserved.is_empty(), "{cleanup:?}");
+    for directory in &cleanup.preserved {
+        assert!(
+            directory.exists(),
+            "{directory:?} must be kept for diagnosis"
+        );
+    }
+    let databases = cleanup
+        .preserved
+        .iter()
+        .find(|directory| directory.ends_with("conductor-0"))
+        .expect("the conductor's own directory must be among those kept");
+    assert!(
+        databases.join("databases").join("conductor.db").exists(),
+        "the constructor's databases must still be there"
+    );
+    drop(finish);
+    worker.join().unwrap().unwrap_err();
+    assert_eq!(database_threads(), 0);
+    for directory in &cleanup.preserved {
+        let _ = std::fs::remove_dir_all(directory);
+    }
 }

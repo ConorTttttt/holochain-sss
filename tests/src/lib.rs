@@ -11,15 +11,22 @@ use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::panic::{resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
+use holochain::conductor::config::ConductorConfig;
+use holochain::core::ribosome::inline_ribosome::InlineZomeStore;
 use holochain::prelude::{AgentPubKey, DnaFile};
 use holochain::sweettest::{
     await_consistency, DynSweetRendezvous, SweetCell, SweetConductor, SweetConductorConfig,
     SweetConductorHandle, SweetDnaFile, SweetLocalRendezvous, SweetZome,
 };
+use holochain::tracing::field::{Field, Visit};
+use holochain::tracing::instrument::WithSubscriber;
+use holochain::tracing::subscriber::Interest;
+use holochain::tracing::{span, Event as TraceEvent, Metadata, Subscriber};
+use holochain_state::test_utils::TestDir;
 use serde::{de::DeserializeOwned, Serialize};
 use sss_holochain::sss_native::engine::{Event, PlanRef};
 use sss_holochain::sss_native::keys::MasterKey;
@@ -169,6 +176,38 @@ async fn wait_for_database_workers(wait: Duration) -> usize {
     }
 }
 
+/// Files under `directories` this process has open.
+pub fn open_files_under(directories: &[PathBuf]) -> Vec<PathBuf> {
+    let Ok(descriptors) = std::fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = descriptors
+        .flatten()
+        .filter_map(|descriptor| std::fs::read_link(descriptor.path()).ok())
+        .filter(|target| {
+            directories
+                .iter()
+                .any(|directory| target.starts_with(directory))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Waits for this process to close every file under `directories`. Returns those
+/// still open. Not every database a conductor opens has a worker thread of its own:
+/// those it opens while being built do not, so the threads alone can miss them.
+async fn wait_for_files(directories: &[PathBuf], wait: Duration) -> Vec<PathBuf> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let open = open_files_under(directories);
+        if open.is_empty() || Instant::now() > deadline {
+            return open;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// What [`with_conductors`] found and did, for checking that it did so.
 #[derive(Clone, Debug, Default)]
 pub struct Cleanup {
@@ -198,7 +237,7 @@ pub fn last_cleanup() -> Cleanup {
 ///
 /// 1. Stop each conductor still running, then its network spaces, then the one
 ///    database pool Holochain exposes. See [`stop_conductor`].
-/// 2. Wait for the SQLite workers.
+/// 2. Wait for the SQLite workers, and for every file in the directories to close.
 /// 3. Shut down the runtime.
 /// 4. Release the database directories, or if anything above fell short, keep them
 ///    for diagnosis and say where they are.
@@ -273,7 +312,14 @@ async fn stop_everything(wait: Duration) -> (Vec<Remains>, Cleanup) {
             open_databases()
         ));
     }
-    cleanup.directories_intact = remains.iter().all(Remains::directories_exist);
+    let directories: Vec<PathBuf> = remains.iter().flat_map(Remains::directories).collect();
+    let open = wait_for_files(&directories, wait).await;
+    if !open.is_empty() {
+        cleanup.problems.push(format!(
+            "files still open in the database directories: {open:?}"
+        ));
+    }
+    cleanup.directories_intact = directories.iter().all(|directory| directory.exists());
     (remains, cleanup)
 }
 
@@ -364,12 +410,13 @@ struct Remains {
 }
 
 impl Remains {
-    fn directories_exist(&self) -> bool {
+    fn directories(&self) -> Vec<PathBuf> {
         self.directory
             .iter()
             .map(tempfile::TempDir::path)
             .chain(self.conductors.iter().map(SweetConductor::db_path))
-            .all(Path::exists)
+            .map(Path::to_path_buf)
+            .collect()
     }
 
     /// Leaves the directories on disk. Returns where they are.
@@ -404,6 +451,10 @@ impl DerefMut for Conductors {
 /// A point in [`Network::try_start`], with the conductor it concerns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
+    /// Inside Holochain's construction of that conductor, once its databases are
+    /// open and its scheduler is running: Holochain logs that, and the log is made
+    /// to panic. Nothing of what it built has been handed back yet.
+    ConductorConstruction(usize),
     /// That conductor has been created.
     ConductorCreated(usize),
     /// Every conductor exists and the DNA is not loaded yet.
@@ -439,6 +490,60 @@ impl std::error::Error for StartupError {}
 
 fn startup_error(step: &str, error: impl fmt::Display) -> StartupError {
     StartupError(format!("{step}: {error}"))
+}
+
+/// The message Holochain logs once a conductor's scheduler task is running.
+const SCHEDULER_STARTED: &str = "Conductor startup: scheduler task started.";
+
+/// Panics at [`SCHEDULER_STARTED`], when attached to a conductor's construction.
+struct PanicInsideConstruction;
+
+struct Message(String);
+
+impl Visit for Message {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl Subscriber for PanicInsideConstruction {
+    fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+    fn event(&self, event: &TraceEvent<'_>) {
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        if message.0 == SCHEDULER_STARTED {
+            panic!("injected panic inside conductor construction");
+        }
+    }
+
+    fn enter(&self, _: &span::Id) {}
+
+    fn exit(&self, _: &span::Id) {}
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string))
+        .unwrap_or_else(|| "a panic with no message".into())
 }
 
 fn reach(stage: Stage, fault: Option<StartupFault>) -> Result<(), StartupError> {
@@ -497,7 +602,7 @@ impl Network {
     ) -> Result<Self, StartupError> {
         let mut network = Self::empty().await?;
         for index in 0..count {
-            network.add_conductor().await;
+            network.add_conductor(fault).await?;
             reach(Stage::ConductorCreated(index), fault)?;
         }
         reach(Stage::DnaLoad, fault)?;
@@ -524,7 +629,7 @@ impl Network {
     pub async fn bare(count: usize) -> Self {
         let mut network = Self::empty().await.unwrap();
         for _ in 0..count {
-            network.add_conductor().await;
+            network.add_conductor(None).await.unwrap();
         }
         network
     }
@@ -541,13 +646,59 @@ impl Network {
         })
     }
 
-    async fn add_conductor(&mut self) {
-        let conductor = SweetConductor::from_config_rendezvous(
-            SweetConductorConfig::rendezvous(true),
-            self.rendezvous.clone(),
-        )
-        .await;
-        self.conductors.push(conductor);
+    /// Creates a conductor whose databases are in a directory of this network's,
+    /// owned here before Holochain starts building it.
+    ///
+    /// `SweetConductor`'s own constructors create the directory themselves and hand
+    /// it over only once the conductor is built. Building opens databases first, so
+    /// a failure part of the way through would drop the directory under the workers
+    /// using it. Here the conductor is put together stopped, kept, and only then
+    /// built, by the `SweetConductor::startup` that a restart also uses. A failure
+    /// inside leaves whatever it opened to [`with_conductors`], like any other.
+    async fn add_conductor(&mut self, fault: Option<StartupFault>) -> Result<(), StartupError> {
+        let index = self.conductors.len();
+        let network_directory = self.directory.as_ref().expect("network has stopped");
+        let directory = network_directory.path().join(format!("conductor-{index}"));
+        std::fs::create_dir(&directory)
+            .map_err(|error| startup_error("conductor directory", error))?;
+        let mut config: ConductorConfig = SweetConductorConfig::rendezvous(true)
+            .apply_rendezvous(&self.rendezvous)
+            .into();
+        config.tracing_scope = Some(directory.display().to_string());
+        config.data_root_path = Some(directory.clone().into());
+        let injected = match fault {
+            Some(StartupFault::Fail(stage) | StartupFault::Panic(stage)) => {
+                stage == Stage::ConductorConstruction(index)
+            }
+            None => false,
+        };
+        self.conductors.push(SweetConductor::from((
+            None,
+            // Never removes the directory: the network's own does that.
+            TestDir::Perm(directory),
+            holochain_keystore::test_keystore(),
+            Arc::new(config),
+            InlineZomeStore::default(),
+            Some(self.rendezvous.clone()),
+        )));
+        let conductor = self.conductors.last_mut().expect("just added");
+        let started = if injected {
+            AssertUnwindSafe(conductor.startup().with_subscriber(PanicInsideConstruction))
+                .catch_unwind()
+                .await
+        } else {
+            AssertUnwindSafe(conductor.startup()).catch_unwind().await
+        };
+        match started {
+            Ok(()) => Ok(()),
+            Err(panic) if injected && matches!(fault, Some(StartupFault::Panic(_))) => {
+                resume_unwind(panic)
+            }
+            Err(panic) => Err(startup_error(
+                "conductor construction",
+                panic_message(panic.as_ref()),
+            )),
+        }
     }
 
     async fn add_agent(&mut self, index: usize, cell: SweetCell) -> Result<(), StartupError> {
