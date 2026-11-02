@@ -559,3 +559,159 @@ async fn messages_that_do_not_fit_are_reported_and_cost_one_lookup_a_poll() {
     assert!(report.overflowed.is_empty(), "{report:?}");
     assert_eq!(report.deferred, 1);
 }
+
+/// Publishes another binding for an agent, as a reinstallation that lost track of
+/// its first binding would. `key` defaults to the agent's current key.
+fn bind_again(scene: &Scene, index: usize, key: Option<[u8; 32]>) -> KeyBindingRecord {
+    let agent = AgentId::new([index as u8 + 1; ID_LEN]);
+    let mut world = scene.world.borrow_mut();
+    let first = world.bindings[&agent][0].clone();
+    let again = KeyBindingRecord {
+        action: world.action(),
+        public_key: key.unwrap_or(first.public_key),
+        ..first
+    };
+    world.bindings.get_mut(&agent).unwrap().push(again.clone());
+    again
+}
+
+async fn enrolled(scene: &mut Scene, secret: &[u8]) -> PlanRef {
+    let plan = scene.enrol_to_delivery(2, secret).await;
+    scene.poll_all().await;
+    scene.poll_all().await;
+    plan
+}
+
+/// Sends a request citing `binding` and has guardian 1 read it.
+async fn request_citing(
+    scene: &mut Scene,
+    plan: PlanRef,
+    binding: &ActionId,
+    ttl_ms: u64,
+) -> ([u8; 32], PollReport) {
+    scene.nodes[0].engine().set_key_binding(binding).unwrap();
+    let request = scene.nodes[0]
+        .request_recovery(plan.plan_id, ttl_ms)
+        .await
+        .unwrap();
+    let report = scene.nodes[1].poll().await.unwrap();
+    (request, report)
+}
+
+fn requested(report: &PollReport, request: [u8; 32]) -> bool {
+    report.events.iter().any(
+        |event| matches!(event, Event::RecoveryRequested(pending) if pending.request_id == request),
+    )
+}
+
+#[tokio::test]
+async fn a_request_citing_either_of_two_bindings_of_its_key_is_authenticated() {
+    let mut scene = Scene::new(2).await;
+    let secret = generate_key().to_vec();
+    let plan = enrolled(&mut scene, &secret).await;
+    let owner = scene.nodes[0].agent().clone();
+    let first = scene.world.borrow().bindings[&owner][0].clone();
+    let second = bind_again(&scene, 0, None);
+
+    // Each binding, from an empty cache and a full one, in either lookup order.
+    let mut last = None;
+    for (cited, restart, reversed) in [
+        (&first, true, false),
+        (&second, false, false),
+        (&first, false, false),
+        (&second, true, true),
+        (&first, true, true),
+        (&first, false, false),
+    ] {
+        if restart {
+            scene.restart(1).await;
+        }
+        if reversed {
+            scene
+                .world
+                .borrow_mut()
+                .bindings
+                .get_mut(&owner)
+                .unwrap()
+                .reverse();
+        }
+        let (request, report) = request_citing(&mut scene, plan, &cited.action, HOUR_MS).await;
+        assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+        assert!(requested(&report, request), "{report:?}");
+        last = Some(request);
+    }
+
+    let request = last.unwrap();
+    scene.nodes[2].poll().await.unwrap();
+    for index in [1, 2] {
+        scene.nodes[index]
+            .approve_recovery_request(request)
+            .await
+            .unwrap();
+    }
+    scene.nodes[0].poll().await.unwrap();
+    let recovered = scene.nodes[0].complete_recovery(&request).unwrap();
+    assert_eq!(recovered.as_slice(), secret.as_slice());
+}
+
+#[tokio::test]
+async fn a_request_citing_a_binding_that_is_not_its_own_is_never_acted_on() {
+    let mut scene = Scene::new(2).await;
+    let plan = enrolled(&mut scene, generate_key().as_slice()).await;
+    let owner = scene.nodes[0].agent().clone();
+
+    // A binding of the owner's, for another key.
+    let other_key = sss_holochain::sss_native::channel::ChannelKey::generate().public_key();
+    let other = bind_again(&scene, 0, Some(other_key));
+    let (_, report) = request_citing(&mut scene, plan, &other.action, HOUR_MS).await;
+    // The guardian had not seen that binding: it looks again at the next poll.
+    assert_eq!(report.deferred, 1, "{report:?}");
+    let report = scene.nodes[1].poll().await.unwrap();
+    assert!(
+        matches!(report.rejected.as_slice(), [(_, Error::UntrustedSenderKey)]),
+        "{report:?}"
+    );
+    assert_eq!(report.deferred, 0, "{report:?}");
+
+    // A binding of the right key, published by someone else.
+    let foreign = {
+        let mut world = scene.world.borrow_mut();
+        let mut foreign = world.bindings[&owner][0].clone();
+        foreign.action = world.action();
+        foreign.author = AgentId::new([3; ID_LEN]);
+        world
+            .bindings
+            .entry(foreign.author.clone())
+            .or_default()
+            .push(foreign.clone());
+        foreign
+    };
+    let (_, report) = request_citing(&mut scene, plan, &foreign.action, HOUR_MS).await;
+    assert!(report
+        .events
+        .iter()
+        .all(|event| !matches!(event, Event::RecoveryRequested(_))));
+
+    // An action that no one published.
+    let (_, report) = request_citing(
+        &mut scene,
+        plan,
+        &ActionId::new([0xee; ID_LEN]),
+        2 * 60 * 1000,
+    )
+    .await;
+    assert!(report
+        .events
+        .iter()
+        .all(|event| !matches!(event, Event::RecoveryRequested(_))));
+
+    // Neither is ever acted on, and both are gone once their requests lapse.
+    let later = now() + HOUR_MS + 1;
+    let report = scene.nodes[1].poll_at(later).await.unwrap();
+    assert!(report
+        .events
+        .iter()
+        .all(|event| !matches!(event, Event::RecoveryRequested(_))));
+    assert_eq!(report.deferred, 0, "{report:?}");
+    assert!(scene.nodes[1].pending_approvals().unwrap().is_empty());
+}

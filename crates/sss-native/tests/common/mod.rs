@@ -196,7 +196,7 @@ impl Net {
             Inbound {
                 sender: sender.clone(),
                 packet,
-                sender_binding: Some(binding),
+                sender_bindings: vec![binding],
             },
             NOW,
         )

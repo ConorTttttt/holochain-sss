@@ -9,7 +9,7 @@ use common::*;
 use rusqlite::Connection;
 use sss_native::engine::{Engine, Event, Inbound, InboxOutcome, InboxPass, PlanRef};
 use sss_native::keys::MasterKey;
-use sss_native::protocol::{MessageKind, RecoveryRequestBody, SealedPacket};
+use sss_native::protocol::{MessageKind, RecoveryRequestBody, SealedPacket, ShareDeliveryBody};
 use sss_native::store::SecureStore;
 use sss_native::{Disposition, Error, Wait};
 
@@ -19,7 +19,10 @@ fn inbound(net: &Net, sender: usize, packet: SealedPacket, bound: bool) -> Inbou
     Inbound {
         sender: net.nodes[sender].agent.clone(),
         packet,
-        sender_binding: bound.then(|| net.nodes[sender].binding.clone()),
+        sender_bindings: bound
+            .then(|| net.nodes[sender].binding.clone())
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -1095,4 +1098,354 @@ fn only_faults_of_this_node_stop_the_inbox() {
     for error in reject {
         assert_eq!(error.disposition(), Disposition::Reject, "{error}");
     }
+}
+
+const MINUTE: u64 = 60 * 1000;
+
+/// Makes a node's store fail every write to `namespace`, as a failing disk would at
+/// that point. Writes succeed again once the returned connection is given to
+/// [`allow_writes`].
+fn refuse_writes(net: &Net, index: usize, namespace: &str) -> Connection {
+    let connection = Connection::open(&net.nodes[index].path).unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_writes BEFORE INSERT ON records
+             WHEN NEW.namespace = '{namespace}'
+             BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;"
+        ))
+        .unwrap();
+    connection
+}
+
+fn allow_writes(connection: Connection) {
+    connection
+        .execute_batch("DROP TRIGGER refuse_writes")
+        .unwrap();
+}
+
+/// A two-minute request read by guardian 1 before its share, and retried until its
+/// next try falls after its deadline. The share is left in guardian 1's queue.
+fn request_backed_off_past_its_deadline(net: &mut Net, plan: PlanRef) -> [u8; 32] {
+    let (request_id, _) = net.nodes[0]
+        .engine
+        .request_recovery(plan.plan_id, NOW, 2 * MINUTE)
+        .unwrap();
+    net.flush();
+    let agent = net.nodes[1].agent.clone();
+    let (sender, request) = net.queues.get_mut(&agent).unwrap().pop_back().unwrap();
+    let message = inbound(net, net.index_of(&sender), request, true);
+    hold(net, 1, 3, message, NOW);
+    loop {
+        let next = engine(net, 1).quarantine().unwrap()[0].1.next_retry_ms;
+        if next > NOW + 2 * MINUTE {
+            return request_id;
+        }
+        retry_pass(net, 1, true, next);
+    }
+}
+
+/// Approves and completes a recovery, then checks that nothing can be approved twice.
+fn recover_after(net: &mut Net, request_id: [u8; 32], key: &[u8]) {
+    net.settle();
+    net.approve(&[1, 2], request_id);
+    let recovered = net.nodes[0].engine.complete_recovery(&request_id).unwrap();
+    assert_eq!(recovered.as_slice(), key);
+    assert!(matches!(
+        engine(net, 1).approve_recovery_request(request_id, NOW),
+        Err(Error::AlreadyAnswered)
+    ));
+}
+
+fn approvals(outcomes: &[InboxOutcome]) -> usize {
+    outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, InboxOutcome::Applied(Event::RecoveryRequested(_))))
+        .count()
+}
+
+/// The share is stored, and recording that its message is finished fails.
+fn a_share_whose_settlement_fails(restarting: bool) {
+    let mut net = Net::new(3);
+    let key = sss_native::generate_key().to_vec();
+    let plan = shares_in_flight(&mut net, 2, &key);
+    let request_id = request_backed_off_past_its_deadline(&mut net, plan);
+    let arrival = NOW + 64 * 1000;
+    let (sender, share) = take_packet(&mut net, 1);
+
+    let failing = refuse_writes(&net, 1, "inbox-settled");
+    let mut pass = engine(&mut net, 1).begin_inbox().unwrap();
+    let message = inbound(&net, sender, share.clone(), true);
+    let outcome = process(&mut net, 1, &mut pass, 4, message, arrival);
+    assert!(
+        matches!(outcome, InboxOutcome::Stopped(Error::Storage(_))),
+        "{outcome:?}"
+    );
+    engine(&mut net, 1).finish_inbox(pass).unwrap();
+    // The share itself is stored: its acknowledgement is queued.
+    assert_eq!(
+        engine(&mut net, 1).pending_outbound(arrival).unwrap().len(),
+        1
+    );
+    allow_writes(failing);
+    if restarting {
+        net.nodes[1].restart();
+    }
+
+    // The next poll reads the share again, finds it applied, and acts on the request.
+    let now = arrival + 1000;
+    let mut pass = engine(&mut net, 1).begin_inbox().unwrap();
+    assert!(!pass.is_settled(4));
+    let message = inbound(&net, sender, share, true);
+    assert!(matches!(
+        process(&mut net, 1, &mut pass, 4, message, now),
+        InboxOutcome::Applied(Event::Duplicate)
+    ));
+    let outcomes = retry(&mut net, 1, &mut pass, true, now);
+    assert_eq!(approvals(&outcomes), 1, "{outcomes:?}");
+    engine(&mut net, 1).finish_inbox(pass).unwrap();
+    assert_eq!(engine(&mut net, 1).pending_approvals(now).unwrap().len(), 1);
+    assert_eq!(
+        engine(&mut net, 1).pending_outbound(now).unwrap().len(),
+        1,
+        "one share, one acknowledgement"
+    );
+    recover_after(&mut net, request_id, &key);
+}
+
+#[test]
+fn a_share_whose_settlement_fails_still_wakes_the_request_waiting_for_it() {
+    a_share_whose_settlement_fails(false);
+}
+
+#[test]
+fn a_share_whose_settlement_fails_still_wakes_the_request_after_a_restart() {
+    a_share_whose_settlement_fails(true);
+}
+
+/// The share wakes the request, and the request then meets a storage failure.
+fn a_woken_request_meeting_a_storage_failure(restarting: bool) {
+    let mut net = Net::new(3);
+    let key = sss_native::generate_key().to_vec();
+    let plan = shares_in_flight(&mut net, 2, &key);
+    let request_id = request_backed_off_past_its_deadline(&mut net, plan);
+    let arrival = NOW + 64 * 1000;
+    let (sender, share) = take_packet(&mut net, 1);
+
+    let failing = refuse_writes(&net, 1, "requests");
+    let mut pass = engine(&mut net, 1).begin_inbox().unwrap();
+    let message = inbound(&net, sender, share, true);
+    assert!(matches!(
+        process(&mut net, 1, &mut pass, 4, message, arrival),
+        InboxOutcome::Applied(Event::ShareStored { .. })
+    ));
+    let outcomes = retry(&mut net, 1, &mut pass, true, arrival);
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [InboxOutcome::Stopped(Error::Storage(_))]
+        ),
+        "{outcomes:?}"
+    );
+    engine(&mut net, 1).finish_inbox(pass).unwrap();
+    allow_writes(failing);
+    if restarting {
+        net.nodes[1].restart();
+    }
+
+    let now = arrival + 1000;
+    let outcomes = retry_pass(&mut net, 1, true, now);
+    assert_eq!(approvals(&outcomes), 1, "{outcomes:?}");
+    assert!(engine(&mut net, 1).quarantine().unwrap().is_empty());
+    recover_after(&mut net, request_id, &key);
+
+    // A redelivery of the request is recognised, and asks no one again.
+    let outcomes = retry_pass(&mut net, 1, true, now);
+    assert!(outcomes.is_empty(), "{outcomes:?}");
+}
+
+#[test]
+fn a_woken_request_that_meets_a_storage_failure_stays_woken() {
+    a_woken_request_meeting_a_storage_failure(false);
+}
+
+#[test]
+fn a_woken_request_that_meets_a_storage_failure_stays_woken_across_a_restart() {
+    a_woken_request_meeting_a_storage_failure(true);
+}
+
+#[test]
+fn a_woken_request_still_lapses_at_its_own_deadline() {
+    let mut net = Net::new(3);
+    let plan = shares_in_flight(&mut net, 2, &[7; 32]);
+    request_backed_off_past_its_deadline(&mut net, plan);
+    let arrival = NOW + 64 * 1000;
+    let (sender, share) = take_packet(&mut net, 1);
+    let failing = refuse_writes(&net, 1, "requests");
+    let mut pass = engine(&mut net, 1).begin_inbox().unwrap();
+    let message = inbound(&net, sender, share, true);
+    process(&mut net, 1, &mut pass, 4, message, arrival);
+    retry(&mut net, 1, &mut pass, true, arrival);
+    engine(&mut net, 1).finish_inbox(pass).unwrap();
+    allow_writes(failing);
+
+    // The store recovers only after the request's own deadline.
+    let outcomes = retry_pass(&mut net, 1, true, NOW + 2 * MINUTE);
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [InboxOutcome::Rejected(Error::RequestExpired)]
+        ),
+        "{outcomes:?}"
+    );
+    assert!(engine(&mut net, 1)
+        .pending_approvals(NOW)
+        .unwrap()
+        .is_empty());
+    assert!(engine(&mut net, 1).quarantine().unwrap().is_empty());
+}
+
+/// The parts of the share delivery meant for guardian 1, opened as guardian 1.
+fn delivery_parts(net: &mut Net) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (_, packet) = take_packet(net, 1);
+    let (_, payload) = net.nodes[1]
+        .key
+        .open(&net.nodes[0].key.public_key(), &packet)
+        .unwrap();
+    let body = ShareDeliveryBody::decode(&payload).unwrap();
+    (
+        body.manifest.to_vec(),
+        body.plan.to_vec(),
+        body.share.to_vec(),
+    )
+}
+
+/// A delivery's manifest, plan and share.
+type Parts<'a> = (&'a [u8], &'a [u8], &'a [u8]);
+
+/// A share delivery to guardian 1, sealed by `from` claiming to be the plan's owner
+/// or itself.
+fn delivery(
+    net: &Net,
+    from: usize,
+    plan: PlanRef,
+    sequence: u64,
+    (manifest, sealed_plan, share): Parts,
+) -> SealedPacket {
+    let body = ShareDeliveryBody {
+        manifest,
+        plan: sealed_plan,
+        share,
+    };
+    let mut payload = Vec::with_capacity(body.encoded_len());
+    body.encode_into(&mut payload);
+    forge(
+        &net.nodes[from],
+        MessageKind::ShareDelivery,
+        plan,
+        [0; 32],
+        &net.nodes[from].agent.clone(),
+        &net.nodes[1].agent.clone(),
+        sequence,
+        &net.nodes[1].key.public_key(),
+        &payload,
+    )
+}
+
+#[test]
+fn a_share_for_an_unknown_plan_is_refused_if_it_cannot_be_valid() {
+    let mut net = Net::new(3);
+    let plan = shares_in_flight(&mut net, 2, &[7; 32]);
+    let (manifest, sealed_plan, share) = delivery_parts(&mut net);
+    // Another guardian's share of the same plan.
+    let other_share = {
+        let (_, packet) = take_packet(&mut net, 2);
+        let (_, payload) = net.nodes[2]
+            .key
+            .open(&net.nodes[0].key.public_key(), &packet)
+            .unwrap();
+        ShareDeliveryBody::decode(&payload).unwrap().share.to_vec()
+    };
+    // The plan of another epoch, and a manifest it does not match.
+    let mut tampered_share = share.clone();
+    *tampered_share.last_mut().unwrap() ^= 1;
+    let truncated_plan = &sealed_plan[..sealed_plan.len() / 2];
+    let next_epoch = PlanRef {
+        plan_id: plan.plan_id,
+        epoch: plan.epoch + 1,
+    };
+    rebuild_guardian(&mut net, 1);
+
+    let cases: [(&str, usize, PlanRef, Parts); 7] = [
+        (
+            "malformed share",
+            0,
+            plan,
+            (&manifest, &sealed_plan, b"not a share"),
+        ),
+        (
+            "malformed plan",
+            0,
+            plan,
+            (&manifest, truncated_plan, &share),
+        ),
+        (
+            "malformed manifest",
+            0,
+            plan,
+            (b"not a manifest", &sealed_plan, &share),
+        ),
+        (
+            "someone else's share",
+            0,
+            plan,
+            (&manifest, &sealed_plan, &other_share),
+        ),
+        (
+            "share failing its commitment",
+            0,
+            plan,
+            (&manifest, &sealed_plan, &tampered_share),
+        ),
+        (
+            "plan and epoch disagree",
+            0,
+            next_epoch,
+            (&manifest, &sealed_plan, &share),
+        ),
+        (
+            "sender is not the owner",
+            2,
+            plan,
+            (&manifest, &sealed_plan, &share),
+        ),
+    ];
+    for (sequence, (case, from, plan, parts)) in (10..).zip(cases) {
+        let packet = delivery(&net, from, plan, sequence, parts);
+        let message = inbound(&net, from, packet, true);
+        let outcome = hold(&mut net, 1, sequence, message, NOW);
+        assert!(
+            matches!(outcome, InboxOutcome::Rejected(_)),
+            "{case}: {outcome:?}"
+        );
+    }
+    assert!(engine(&mut net, 1).quarantine().unwrap().is_empty());
+
+    // The genuine share is kept for the invitation, through a restart.
+    let packet = delivery(&net, 0, plan, 30, (&manifest, &sealed_plan, &share));
+    let message = inbound(&net, 0, packet, true);
+    assert!(matches!(
+        hold(&mut net, 1, 30, message, NOW),
+        InboxOutcome::Held(Error::Awaiting {
+            wait: Wait::Plan,
+            ..
+        })
+    ));
+    net.nodes[1].restart();
+    let invitation = invite_again(&mut net, plan, 1);
+    let message = inbound(&net, 0, invitation, true);
+    hold(&mut net, 1, 31, message, NOW);
+    engine(&mut net, 1).accept_guardian_role(plan, NOW).unwrap();
+    net.nodes[1].restart();
+    assert_eq!(stored(&retry_pass(&mut net, 1, true, NOW)), 1);
+    assert!(engine(&mut net, 1).quarantine().unwrap().is_empty());
 }

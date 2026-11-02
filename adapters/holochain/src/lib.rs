@@ -23,7 +23,7 @@ use sss_native::protocol::api::{
 };
 use sss_native::protocol::{AgentId, GuardianCandidate, SealedPacket};
 use sss_native::store::SecureStore;
-use sss_native::{Error, Zeroizing};
+use sss_native::{Error, Wait, Zeroizing};
 
 pub use sss_native;
 
@@ -174,7 +174,12 @@ fn now_ms() -> u64 {
 pub struct SssNode<C> {
     caller: C,
     engine: Engine,
-    binding_cache: BTreeMap<(AgentId, [u8; 32]), KeyBindingRecord>,
+    /// Every binding seen for each agent. Bindings are never deleted, so what has
+    /// been seen stays valid, and nothing seen is dropped by a later lookup.
+    binding_cache: BTreeMap<AgentId, Vec<KeyBindingRecord>>,
+    /// Agents with a message waiting for a binding it cites, which the cache does
+    /// not hold. Looked up again at the start of the next poll.
+    stale_bindings: BTreeSet<AgentId>,
 }
 
 impl<C: ZomeCaller> SssNode<C> {
@@ -185,6 +190,7 @@ impl<C: ZomeCaller> SssNode<C> {
             caller,
             engine: Engine::open(store, agent)?,
             binding_cache: BTreeMap::new(),
+            stale_bindings: BTreeSet::new(),
         })
     }
 
@@ -519,9 +525,19 @@ impl<C: ZomeCaller> SssNode<C> {
         let mut report = PollReport::default();
         report.sent += self.flush(&mut report.deliveries).await?.0;
 
+        let mut asked = BTreeSet::new();
+        for sender in std::mem::take(&mut self.stale_bindings) {
+            asked.insert(sender.clone());
+            match self.look_up_bindings(&sender).await {
+                Some(true) => self.engine.bindings_found(&sender),
+                Some(false) => {}
+                None => {
+                    self.stale_bindings.insert(sender);
+                }
+            }
+        }
         let mut pass = self.engine.begin_inbox()?;
         let mut after = pass.cursor();
-        let mut absent = BTreeSet::new();
         'inbox: loop {
             let query = InboxQuery {
                 after_seq: after as u32,
@@ -535,12 +551,12 @@ impl<C: ZomeCaller> SssNode<C> {
                 if pass.is_settled(sequence) {
                     continue;
                 }
-                let inbound = self.inbound(item.sender, item.packet, &mut absent).await;
+                let inbound = self.inbound(item.sender, item.packet, &mut asked).await;
                 let sender = inbound.sender.clone();
                 let outcome = self
                     .engine
                     .process_inbox(&mut pass, sequence, inbound, now_ms)?;
-                if !report.record(sender, outcome) {
+                if !self.record(&mut report, sender, outcome) {
                     break 'inbox;
                 }
             }
@@ -561,13 +577,13 @@ impl<C: ZomeCaller> SssNode<C> {
             budget -= due.len();
             for message in due {
                 let inbound = self
-                    .inbound(message.sender, message.packet, &mut absent)
+                    .inbound(message.sender, message.packet, &mut asked)
                     .await;
                 let sender = inbound.sender.clone();
                 let outcome =
                     self.engine
                         .process_inbox(&mut pass, message.sequence, inbound, now_ms)?;
-                if !report.record(sender, outcome) {
+                if !self.record(&mut report, sender, outcome) {
                     break 'retries;
                 }
             }
@@ -580,43 +596,61 @@ impl<C: ZomeCaller> SssNode<C> {
         Ok(report)
     }
 
-    /// A message with whatever binding can be found for its sender. A failed lookup
-    /// means the same as an absent one: the DHT cannot say yet. One unreachable peer
-    /// must not stall the whole inbox, particularly just after a restart, before the
-    /// network is up. `absent` is the senders this poll has already asked about, so
-    /// that many messages from one sender cost one lookup.
+    /// Files one message's outcome. Returns false if the pass must end.
+    fn record(&mut self, report: &mut PollReport, sender: AgentId, outcome: InboxOutcome) -> bool {
+        if let InboxOutcome::Held(Error::Awaiting {
+            wait: Wait::SenderKey,
+            ..
+        }) = &outcome
+        {
+            self.stale_bindings.insert(sender.clone());
+        }
+        report.record(sender, outcome)
+    }
+
+    /// A message with every binding known for its sender. The sender is looked up
+    /// if none of them binds the packet's key. A failed lookup means the same as an
+    /// absent one: the DHT cannot say yet. One unreachable peer must not stall the whole inbox,
+    /// particularly just after a restart, before the network is up. `asked` is the
+    /// senders this poll has already looked up, so that many messages from one
+    /// sender cost one lookup.
     async fn inbound(
         &mut self,
         sender: AgentId,
         packet: SealedPacket,
-        absent: &mut BTreeSet<AgentId>,
+        asked: &mut BTreeSet<AgentId>,
     ) -> Inbound {
-        let slot = (sender.clone(), packet.sender_key);
-        let mut sender_binding = self.binding_cache.get(&slot).cloned();
-        if sender_binding.is_none() && !absent.contains(&sender) {
-            sender_binding = self.find_binding(&sender, &packet.sender_key).await;
-            if sender_binding.is_none() {
-                absent.insert(sender.clone());
-            }
+        let known = self.binding_cache.get(&sender).is_some_and(|bindings| {
+            bindings
+                .iter()
+                .any(|binding| binding.public_key == packet.sender_key)
+        });
+        if !known && asked.insert(sender.clone()) {
+            self.look_up_bindings(&sender).await;
         }
         Inbound {
+            sender_bindings: self.binding_cache.get(&sender).cloned().unwrap_or_default(),
             sender,
             packet,
-            sender_binding,
         }
     }
 
-    async fn find_binding(&mut self, sender: &AgentId, key: &[u8; 32]) -> Option<KeyBindingRecord> {
-        let bindings: Vec<KeyBindingRecord> = self
+    /// Adds an agent's bindings to the cache. Returns whether any was new, or `None`
+    /// if the lookup failed.
+    async fn look_up_bindings(&mut self, sender: &AgentId) -> Option<bool> {
+        let found: Vec<KeyBindingRecord> = self
             .caller
             .call("get_encryption_keys", sender.clone())
             .await
             .ok()?;
-        for binding in bindings {
-            self.binding_cache
-                .insert((sender.clone(), binding.public_key), binding);
+        let known = self.binding_cache.entry(sender.clone()).or_default();
+        let before = known.len();
+        for binding in found {
+            if !known.iter().any(|seen| seen.action == binding.action) {
+                known.push(binding);
+            }
         }
-        self.binding_cache.get(&(sender.clone(), *key)).cloned()
+        Some(known.len() > before)
     }
 
     /// Sends queued packets, stopping for a recipient at its first failure so

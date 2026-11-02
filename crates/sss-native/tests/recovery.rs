@@ -12,7 +12,7 @@ use sss_native::protocol::{
     ActionId, MessageKind, PlanManifest, RecoveryRequestBody, ShareDeliveryBody, ID_LEN,
 };
 use sss_native::store::SecureStore;
-use sss_native::{vault, Error};
+use sss_native::{vault, Error, Wait};
 
 fn secret() -> Vec<u8> {
     sss_native::generate_key().to_vec()
@@ -329,7 +329,7 @@ fn missing_binding_is_retryable_and_a_false_binding_is_fatal() {
     let no_binding = Inbound {
         sender: owner.clone(),
         packet: packet.clone(),
-        sender_binding: None,
+        sender_bindings: Vec::new(),
     };
     assert!(matches!(
         net.nodes[target].engine.handle_inbound(no_binding, NOW),
@@ -341,7 +341,7 @@ fn missing_binding_is_retryable_and_a_false_binding_is_fatal() {
     let forged = Inbound {
         sender: owner.clone(),
         packet: packet.clone(),
-        sender_binding: Some(foreign),
+        sender_bindings: vec![foreign],
     };
     assert!(matches!(
         net.nodes[target].engine.handle_inbound(forged, NOW),
@@ -381,7 +381,7 @@ fn a_forged_sender_identity_is_refused() {
     let inbound = Inbound {
         sender: mallory.agent.clone(),
         packet: packet.clone(),
-        sender_binding: Some(mallory.binding.clone()),
+        sender_bindings: vec![mallory.binding.clone()],
     };
     assert!(matches!(
         net.nodes[index].engine.handle_inbound(inbound, NOW),
@@ -392,7 +392,7 @@ fn a_forged_sender_identity_is_refused() {
     let lying = Inbound {
         sender: victim,
         packet,
-        sender_binding: Some(mallory.binding.clone()),
+        sender_bindings: vec![mallory.binding.clone()],
     };
     assert!(matches!(
         net.nodes[index].engine.handle_inbound(lying, NOW),
@@ -443,7 +443,7 @@ fn an_unauthorized_requester_is_refused_even_with_a_valid_binding() {
     let inbound = Inbound {
         sender: mallory.agent.clone(),
         packet,
-        sender_binding: Some(mallory.binding.clone()),
+        sender_bindings: vec![mallory.binding.clone()],
     };
     assert!(matches!(
         net.nodes[index].engine.handle_inbound(inbound, NOW),
@@ -492,9 +492,10 @@ fn shares_cannot_be_redirected_by_substituting_the_destination_key() {
     let (_, mut packet) = net.queues.get_mut(&agent).unwrap().pop_front().unwrap();
     let attacker = sss_native::channel::ChannelKey::generate();
     packet.sender_key = attacker.public_key();
+    // No binding of the owner's binds that key, so the packet cannot be opened.
     assert!(matches!(
         net.deliver(&agent, &owner, packet),
-        Err(Error::UntrustedSenderKey)
+        Err(Error::SenderKeyUnavailable)
     ));
 
     // A request that the attacker seals itself names the attacker as sender,
@@ -827,7 +828,7 @@ fn expired_requests_are_refused_at_every_stage() {
     let inbound = Inbound {
         sender: owner,
         packet,
-        sender_binding: Some(binding),
+        sender_bindings: vec![binding],
     };
     assert!(matches!(
         net.nodes[1].engine.handle_inbound(inbound, later),
@@ -1046,7 +1047,7 @@ fn sender_outside_the_roster_cannot_accept() {
     let inbound = Inbound {
         sender: mallory.agent.clone(),
         packet,
-        sender_binding: Some(mallory.binding.clone()),
+        sender_bindings: vec![mallory.binding.clone()],
     };
     assert!(matches!(
         net.nodes[0].engine.handle_inbound(inbound, NOW),
@@ -1082,7 +1083,7 @@ fn a_replaced_key_on_a_roster_member_is_refused() {
     let inbound = Inbound {
         sender: guardian,
         packet,
-        sender_binding: Some(rotated),
+        sender_bindings: vec![rotated],
     };
     assert!(matches!(
         net.nodes[0].engine.handle_inbound(inbound, NOW),
@@ -1127,7 +1128,7 @@ fn a_changed_requester_key_is_surfaced_to_the_guardian() {
     let inbound = Inbound {
         sender: replacement.agent.clone(),
         packet,
-        sender_binding: Some(binding),
+        sender_bindings: vec![binding],
     };
     match net.nodes[index]
         .engine
@@ -1520,11 +1521,51 @@ fn a_request_naming_a_binding_other_than_the_one_verified_is_refused() {
     let destination = net.nodes[0].key.public_key();
     let mut other = Node::create(net.directory(), 60);
     other.binding.action = ActionId::new([0x66; ID_LEN]);
+    // A binding no one has seen may still arrive, so the request waits for it, but
+    // only until its own deadline.
     let body = request_body(digest, &other, destination);
     assert!(matches!(
         owner_request(&mut net, plan, &body),
+        Err(Error::Awaiting {
+            wait: Wait::SenderKey,
+            deadline_ms: Some(_),
+            ..
+        })
+    ));
+    // The owner's own binding of another key never binds this one.
+    let mut rotated = net.nodes[0].binding.clone();
+    rotated.action = ActionId::new([0x67; ID_LEN]);
+    rotated.public_key = other.key.public_key();
+    let mut citing = Node::create(net.directory(), 62);
+    citing.binding.action = rotated.action.clone();
+    let body = request_body(digest, &citing, destination);
+    let target = net.nodes[1].agent.clone();
+    let owner = net.nodes[0].agent.clone();
+    let packet = forge(
+        &net.nodes[0],
+        MessageKind::RecoveryRequest,
+        plan,
+        [9; 32],
+        &owner,
+        &target,
+        901,
+        &net.nodes[1].key.public_key(),
+        &body,
+    );
+    let inbound = Inbound {
+        sender: owner,
+        packet,
+        sender_bindings: vec![net.nodes[0].binding.clone(), rotated],
+    };
+    assert!(matches!(
+        net.nodes[1].engine.handle_inbound(inbound, NOW),
         Err(Error::UntrustedSenderKey)
     ));
+    assert!(net.nodes[1]
+        .engine
+        .pending_approvals(NOW)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

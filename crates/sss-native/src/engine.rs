@@ -16,8 +16,9 @@
 //!
 //! A packet is opened only under a key with an author-signed binding from the
 //! sender, as authenticated by the conductor. Roster members must additionally
-//! use exactly the key pinned in the manifest. The decrypted context must then
-//! agree with the delivery. Every other field is untrusted.
+//! use exactly the key pinned in the manifest, and a recovery request must cite
+//! exactly the binding it was sent under. The decrypted context must then agree
+//! with the delivery. Every other field is untrusted.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -65,7 +66,7 @@ const DEFAULT_MAX_QUARANTINE: usize = 1024;
 /// never published can be held for good, and quarantine never gives up on one.
 const DEFAULT_MAX_QUARANTINE_PER_SENDER: usize = 64;
 /// First retry of a quarantined message, doubling up to [`RETRY_MAX_MS`]. A change
-/// of the state it waits for brings the retry forward.
+/// of the state it waits for brings the retry forward: see [`Quarantined::woken`].
 const RETRY_BASE_MS: u64 = 1000;
 const RETRY_MAX_MS: u64 = 60 * 60 * 1000;
 
@@ -167,9 +168,11 @@ pub struct Inbound {
     pub sender: AgentId,
     /// The packet.
     pub packet: SealedPacket,
-    /// A binding fetched for `(sender, packet.sender_key)`, or `None` if the DHT
-    /// has not yielded one yet.
-    pub sender_binding: Option<KeyBindingRecord>,
+    /// Every key binding found for `sender`, in any order. An agent may publish
+    /// several, even for one key, so none of them is picked here: the packet opens
+    /// under a binding of its own sender key, and a recovery request must cite one
+    /// exactly. Empty if the DHT has not yielded any yet.
+    pub sender_bindings: Vec<KeyBindingRecord>,
 }
 
 /// Progress through the inbox, from [`Engine::begin_inbox`].
@@ -231,6 +234,12 @@ pub struct Quarantined {
     pub attempts: u32,
     /// When it is next tried, unless what it waits for arrives sooner.
     pub next_retry_ms: u64,
+    /// Something it waits for has arrived since it was last tried, so it is due now
+    /// whatever its schedule. Set in the transaction that made the change, and
+    /// cleared only by trying the message, so that no failure or crash after the
+    /// change can leave it waiting for its schedule.
+    #[serde(default)]
+    pub woken: bool,
 }
 
 /// A quarantined message that is due, for [`Engine::process_inbox`] again.
@@ -418,11 +427,17 @@ pub struct Engine {
     max_outbox: usize,
     max_quarantine: usize,
     max_quarantine_per_sender: usize,
-    /// Quarantined messages to try without waiting for their schedule. Not persisted:
-    /// a new process tries everything once instead.
+    /// Quarantined messages to try without waiting for their schedule, for reasons
+    /// outside this store. Not persisted: a new process tries everything once instead.
     ready: BTreeSet<u64>,
-    /// Plans whose state changed outside a pass.
+    /// Messages in `ready` when a fault of this node ended the pass trying them.
+    /// Ready again at the next pass, but not in that one.
+    ready_next: BTreeSet<u64>,
+    /// Plans whose quarantined messages were marked [`Quarantined::woken`] in the
+    /// store since the pass in progress read them.
     woken_plans: BTreeSet<[u8; 32]>,
+    /// Agents with key bindings found since the last pass.
+    woken_senders: BTreeSet<AgentId>,
     resume: bool,
 }
 
@@ -483,6 +498,19 @@ fn inbox_sequence(id: &[u8]) -> Result<u64> {
     id.try_into()
         .map(u64::from_be_bytes)
         .map_err(|_| Error::StoreCorrupted)
+}
+
+/// Marks every quarantined message of a plan [`Quarantined::woken`], in the
+/// transaction that changes what they may be waiting for.
+fn wake_plan(tx: &Tx<'_>, plan_id: &[u8; 32]) -> Result<()> {
+    for (id, value) in tx.list_records(INBOX_QUARANTINE)? {
+        let mut entry: Quarantined = decode(&value)?;
+        if entry.plan_id == Some(*plan_id) && !entry.woken {
+            entry.woken = true;
+            put(tx, INBOX_QUARANTINE, &id, &entry)?;
+        }
+    }
+    Ok(())
 }
 
 fn retry_delay_ms(attempts: u32) -> u64 {
@@ -585,7 +613,9 @@ impl Engine {
             max_quarantine: DEFAULT_MAX_QUARANTINE,
             max_quarantine_per_sender: DEFAULT_MAX_QUARANTINE_PER_SENDER,
             ready: BTreeSet::new(),
+            ready_next: BTreeSet::new(),
             woken_plans: BTreeSet::new(),
+            woken_senders: BTreeSet::new(),
             resume: true,
         })
     }
@@ -658,14 +688,14 @@ impl Engine {
         if std::mem::take(&mut self.resume) {
             self.ready.extend(quarantine.keys());
         }
+        self.ready.append(&mut self.ready_next);
+        let senders = std::mem::take(&mut self.woken_senders);
         for (sequence, entry) in &quarantine {
-            if entry
-                .plan_id
-                .is_some_and(|plan_id| self.woken_plans.contains(&plan_id))
-            {
+            if entry.wait == Wait::SenderKey && senders.contains(&entry.sender) {
                 self.ready.insert(*sequence);
             }
         }
+        // What was woken is in the records just read.
         self.woken_plans.clear();
         Ok(InboxPass {
             cursor,
@@ -689,41 +719,71 @@ impl Engine {
         pass.tried.insert(sequence);
         let sender = inbound.sender.clone();
         let packet = inbound.packet.clone();
-        if inbound.sender_binding.is_some() {
+        let opens = inbound
+            .sender_bindings
+            .iter()
+            .any(|binding| binding.author == sender && binding.public_key == packet.sender_key);
+        if opens {
+            // Only those never opened: one waiting for the binding it cites is not
+            // helped by a message that cites another.
             self.wake(pass, |entry| {
                 entry.wait == Wait::SenderKey
+                    && entry.plan_id.is_none()
                     && entry.sender == sender
                     && entry.sender_key == packet.sender_key
             });
         }
-        self.ready.remove(&sequence);
-        let error = match self.handle_inbound(inbound, now_ms) {
-            Ok(event) => {
-                self.settle_inbox(pass, sequence)?;
-                // These are the events that create what a kept message can wait for.
-                if let Event::GuardianInvited { plan, .. } | Event::ShareStored { plan, .. } =
-                    &event
-                {
-                    let plan_id = plan.plan_id;
-                    self.wake(pass, |entry| entry.plan_id == Some(plan_id));
+        let was_ready = self.ready.remove(&sequence);
+        let result = self.handle_inbound(inbound, now_ms);
+        // Whatever became of this message, what it woke in the store is woken here.
+        for plan_id in std::mem::take(&mut self.woken_plans) {
+            for entry in pass.quarantine.values_mut() {
+                if entry.plan_id == Some(plan_id) {
+                    entry.woken = true;
                 }
-                return Ok(InboxOutcome::Applied(event));
             }
+        }
+        let error = match result {
+            Ok(event) => match self.settle_inbox(pass, sequence) {
+                Ok(()) => return Ok(InboxOutcome::Applied(event)),
+                // The effect is durable and the record that the message is finished
+                // is not. Read again, it is found to be a duplicate.
+                Err(fault) => return Ok(self.stop(pass, sequence, was_ready, fault)),
+            },
             Err(error) => error,
         };
-        match error.disposition() {
-            Disposition::Stop => {
-                if !pass.quarantine.contains_key(&sequence) {
-                    pass.block(sequence);
-                }
-                Ok(InboxOutcome::Stopped(error))
+        Ok(match error.disposition() {
+            Disposition::Stop => self.stop(pass, sequence, was_ready, error),
+            Disposition::Reject => match self.settle_inbox(pass, sequence) {
+                Ok(()) => InboxOutcome::Rejected(error),
+                Err(fault) => self.stop(pass, sequence, was_ready, fault),
+            },
+            Disposition::Hold => match self.hold(pass, sequence, sender, packet, error, now_ms) {
+                Ok(outcome) => outcome,
+                Err(fault) => self.stop(pass, sequence, was_ready, fault),
+            },
+        })
+    }
+
+    /// Ends the pass at a fault of this node, leaving the message as it was.
+    fn stop(
+        &mut self,
+        pass: &mut InboxPass,
+        sequence: u64,
+        was_ready: bool,
+        fault: Error,
+    ) -> InboxOutcome {
+        if let Some(entry) = pass.quarantine.get_mut(&sequence) {
+            // Due at the next pass, as it was at this one, but not again in this one.
+            // A woken message stays woken in the store.
+            entry.woken = false;
+            if was_ready {
+                self.ready_next.insert(sequence);
             }
-            Disposition::Reject => {
-                self.settle_inbox(pass, sequence)?;
-                Ok(InboxOutcome::Rejected(error))
-            }
-            Disposition::Hold => self.hold(pass, sequence, sender, packet, error, now_ms),
+        } else {
+            pass.block(sequence);
         }
+        InboxOutcome::Stopped(fault)
     }
 
     fn hold(
@@ -767,6 +827,8 @@ impl Engine {
             first_held_ms: earlier.map_or(now_ms, |entry| entry.first_held_ms),
             attempts,
             next_retry_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
+            // It was just tried, after anything that woke it.
+            woken: false,
         };
         let id = sequence.to_be_bytes();
         let keep_packet = earlier.is_none();
@@ -816,7 +878,8 @@ impl Engine {
             .quarantine
             .iter()
             .filter(|(sequence, entry)| {
-                ready.contains(sequence)
+                entry.woken
+                    || ready.contains(sequence)
                     || (!pass.tried.contains(sequence)
                         && (entry.next_retry_ms <= now_ms
                             || entry.deadline_ms.is_some_and(|deadline| deadline <= now_ms)))
@@ -875,6 +938,12 @@ impl Engine {
     /// Has the next pass try every quarantined message, whatever its schedule.
     pub fn retry_quarantine(&mut self) {
         self.resume = true;
+    }
+
+    /// Has the next pass try every quarantined message from `sender` that waits for
+    /// a key binding, for a driver that has just found new bindings of theirs.
+    pub fn bindings_found(&mut self, sender: &AgentId) {
+        self.woken_senders.insert(sender.clone());
     }
 
     /// Discards a quarantined message for good. This is the one way a message can
@@ -1189,7 +1258,8 @@ impl Engine {
             }
             .queue(tx, &manifest.digest())?;
             state.status = status;
-            put(tx, GUARDIAN_PLANS, &key, &state)
+            put(tx, GUARDIAN_PLANS, &key, &state)?;
+            wake_plan(tx, &plan.plan_id)
         })?;
         self.woken_plans.insert(plan.plan_id);
         Ok(())
@@ -1443,11 +1513,13 @@ impl Engine {
     ///
     /// The replay slot and the message's effects commit together: an error leaves
     /// no trace, and a redelivery yields [`Event::Duplicate`] even after a restart.
+    /// So does marking the quarantined messages that the effects may help
+    /// [`Quarantined::woken`].
     pub fn handle_inbound(&mut self, inbound: Inbound, now_ms: u64) -> Result<Event> {
         let Inbound {
             sender,
             packet,
-            sender_binding,
+            sender_bindings,
         } = inbound;
         let via_static_key = packet.recipient_key == self.channel.public_key();
         let session = self
@@ -1461,11 +1533,19 @@ impl Engine {
             _ => {}
         }
         let session_id = session.map(|session| session.request_id);
-        let binding = sender_binding.ok_or(Error::SenderKeyUnavailable)?;
-        // `open` below requires the packet's sender key to equal this binding's.
-        if binding.author != sender {
+        // Only the sender's own bindings were asked for.
+        if sender_bindings
+            .iter()
+            .any(|binding| binding.author != sender)
+        {
             return Err(Error::UntrustedSenderKey);
         }
+        // `open` below requires the packet's sender key to equal this binding's.
+        let binding = sender_bindings
+            .iter()
+            .find(|binding| binding.public_key == packet.sender_key)
+            .ok_or(Error::SenderKeyUnavailable)?
+            .clone();
 
         let (context, payload) = if via_static_key {
             self.channel.open(&binding.public_key, &packet)?
@@ -1493,43 +1573,91 @@ impl Engine {
         }
 
         let digest = packet_digest(&packet);
+        // These create what a quarantined message can wait for.
+        let wakes = matches!(
+            context.kind,
+            MessageKind::Invite | MessageKind::ShareDelivery
+        );
         let Self {
             store,
             agent,
             channel,
             sessions,
             max_outbox,
+            woken_plans,
             ..
         } = self;
         let max_outbox = *max_outbox;
-        store.transaction(|tx| {
-            if tx.record_message(&context, &digest)? == MessageSlot::Duplicate {
-                return Ok(Event::Duplicate);
-            }
-            let plan = PlanRef {
-                plan_id: context.plan_id,
-                epoch: context.epoch,
+        let event = store.transaction(|tx| {
+            let event = if tx.record_message(&context, &digest)? == MessageSlot::Duplicate {
+                Event::Duplicate
+            } else {
+                apply(
+                    tx,
+                    agent,
+                    channel,
+                    sessions,
+                    session_id,
+                    &context,
+                    &packet,
+                    &payload,
+                    &binding,
+                    &sender_bindings,
+                    now_ms,
+                    max_outbox,
+                )?
             };
-            match context.kind {
-                MessageKind::Invite => {
-                    on_invite(tx, agent, channel, &context, &binding, &payload, plan)
-                }
-                MessageKind::Accept => on_answer(tx, &context, &packet, &payload, plan, true),
-                MessageKind::Decline => on_answer(tx, &context, &packet, &payload, plan, false),
-                MessageKind::ShareDelivery => on_share_delivery(
-                    tx, agent, channel, &context, &packet, &payload, plan, now_ms, max_outbox,
-                ),
-                MessageKind::ShareAck => on_share_ack(tx, &context, &packet, &payload, plan),
-                MessageKind::RecoveryRequest => {
-                    on_recovery_request(tx, agent, &context, &binding, &payload, plan, now_ms)
-                }
-                MessageKind::RecoveryResponse | MessageKind::RecoveryDecline => {
-                    let id = session_id.ok_or(Error::WrongRecipient)?;
-                    let session = sessions.get_mut(&id).ok_or(Error::UnknownRequest)?;
-                    on_session_message(session, &context, &packet, &payload, now_ms)
-                }
+            // A redelivery wakes them too: the first delivery may have come from a
+            // version that did not record waking them.
+            if wakes {
+                wake_plan(tx, &context.plan_id)?;
             }
-        })
+            Ok(event)
+        })?;
+        if wakes {
+            woken_plans.insert(context.plan_id);
+        }
+        Ok(event)
+    }
+}
+
+/// Applies a new, authenticated message. `binding` is the sender's binding of the
+/// packet's key; `bindings` are all those it was given.
+#[allow(clippy::too_many_arguments)]
+fn apply(
+    tx: &Tx<'_>,
+    agent: &AgentId,
+    channel: &ChannelKey,
+    sessions: &mut HashMap<[u8; 32], RecoverySession>,
+    session_id: Option<[u8; 32]>,
+    context: &MessageContext,
+    packet: &SealedPacket,
+    payload: &[u8],
+    binding: &KeyBindingRecord,
+    bindings: &[KeyBindingRecord],
+    now_ms: u64,
+    max_outbox: usize,
+) -> Result<Event> {
+    let plan = PlanRef {
+        plan_id: context.plan_id,
+        epoch: context.epoch,
+    };
+    match context.kind {
+        MessageKind::Invite => on_invite(tx, agent, channel, context, binding, payload, plan),
+        MessageKind::Accept => on_answer(tx, context, packet, payload, plan, true),
+        MessageKind::Decline => on_answer(tx, context, packet, payload, plan, false),
+        MessageKind::ShareDelivery => on_share_delivery(
+            tx, agent, channel, context, packet, payload, plan, now_ms, max_outbox,
+        ),
+        MessageKind::ShareAck => on_share_ack(tx, context, packet, payload, plan),
+        MessageKind::RecoveryRequest => {
+            on_recovery_request(tx, agent, context, packet, bindings, payload, plan, now_ms)
+        }
+        MessageKind::RecoveryResponse | MessageKind::RecoveryDecline => {
+            let id = session_id.ok_or(Error::WrongRecipient)?;
+            let session = sessions.get_mut(&id).ok_or(Error::UnknownRequest)?;
+            on_session_message(session, context, packet, payload, now_ms)
+        }
     }
 }
 
@@ -1687,32 +1815,51 @@ fn on_share_delivery(
         plan_id: plan.plan_id,
         deadline_ms: None,
     };
-    let Some(mut state) = get::<GuardianPlan>(tx, GUARDIAN_PLANS, &key)? else {
-        return Err(match tx.epoch_floor(&plan.plan_id)? {
-            Some(floor) if plan.epoch < floor => Error::StaleEpoch,
-            _ => awaiting(Wait::Plan),
-        });
-    };
-    let manifest = PlanManifest::from_bytes(&state.manifest)?;
-    if context.sender != manifest.owner || packet.sender_key != state.owner_key {
-        return Err(Error::UntrustedSenderKey);
+    if tx
+        .epoch_floor(&plan.plan_id)?
+        .is_some_and(|floor| plan.epoch < floor)
+    {
+        return Err(Error::StaleEpoch);
     }
+    // Everything the delivery carries that can be checked without the invitation
+    // comes first, because waiting for an invitation has no deadline. Passing proves
+    // only that the delivery is coherent, not that its plan is genuine.
     let body = ShareDeliveryBody::decode(payload)?;
-    if body.manifest != state.manifest {
+    let manifest = PlanManifest::from_bytes(body.manifest)?;
+    if manifest.plan_id != plan.plan_id || manifest.epoch != plan.epoch {
+        return Err(Error::ContextMismatch("manifest plan"));
+    }
+    if manifest.owner != context.sender {
+        return Err(Error::ContextMismatch("manifest owner"));
+    }
+    let own_entry = manifest.guardian(agent).ok_or(Error::NotAuthorized)?;
+    if own_entry.encryption_key != channel.public_key() {
         return Err(Error::ContextMismatch(
-            "delivery refers to a different manifest",
+            "manifest pins a different key for this guardian",
         ));
     }
     let sealed_plan = RecoveryPlan::from_bytes(body.plan)?;
     check_plan_matches_manifest(&sealed_plan, &manifest)?;
     let share = SecretShare::from_bytes(body.share)?;
-    let own_entry = manifest.guardian(agent).ok_or(Error::NotAuthorized)?;
     if share.share_index() != own_entry.share_index {
         return Err(Error::ContextMismatch(
             "share index does not follow the roster",
         ));
     }
     sealed_plan.verify_share(&share)?;
+
+    // Then whether it is the plan this guardian was invited to.
+    let Some(mut state) = get::<GuardianPlan>(tx, GUARDIAN_PLANS, &key)? else {
+        return Err(awaiting(Wait::Plan));
+    };
+    if body.manifest != state.manifest {
+        return Err(Error::ContextMismatch(
+            "delivery refers to a different manifest",
+        ));
+    }
+    if packet.sender_key != state.owner_key {
+        return Err(Error::UntrustedSenderKey);
+    }
     // Last, so that only a share proven valid can wait for a human's decision.
     match state.status {
         GuardianStatus::Accepted => {}
@@ -1780,11 +1927,13 @@ fn on_share_ack(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn on_recovery_request(
     tx: &Tx<'_>,
     agent: &AgentId,
     context: &MessageContext,
-    binding: &KeyBindingRecord,
+    packet: &SealedPacket,
+    bindings: &[KeyBindingRecord],
     payload: &[u8],
     plan: PlanRef,
     now_ms: u64,
@@ -1792,9 +1941,6 @@ fn on_recovery_request(
     // Whatever needs no local state comes first, so that a message that can never
     // succeed is refused now rather than kept until its prerequisites arrive.
     let body = RecoveryRequestBody::from_bytes(payload)?;
-    if body.requester_binding != binding.action {
-        return Err(Error::UntrustedSenderKey);
-    }
     validate_public_key(&body.destination_key)?;
     let lifetime = body.expires_at_ms.saturating_sub(body.issued_at_ms);
     if lifetime == 0
@@ -1808,6 +1954,19 @@ fn on_recovery_request(
         wait,
         plan_id: plan.plan_id,
         deadline_ms: Some(body.expires_at_ms),
+    };
+    // The request must have been sent under exactly the binding it cites. Bindings
+    // are never deleted, so one known to bind something else never will bind this.
+    let binding = match bindings
+        .iter()
+        .find(|binding| binding.action == body.requester_binding)
+    {
+        Some(cited) if cited.author == context.sender && cited.public_key == packet.sender_key => {
+            cited
+        }
+        Some(_) => return Err(Error::UntrustedSenderKey),
+        // The DHT may not have yielded it yet.
+        None => return Err(awaiting(Wait::SenderKey)),
     };
     let key = plan_key(&plan.plan_id, plan.epoch);
     let Some(state) = get::<GuardianPlan>(tx, GUARDIAN_PLANS, &key)? else {

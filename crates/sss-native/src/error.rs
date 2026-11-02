@@ -24,7 +24,8 @@ pub enum Disposition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Wait {
     /// A key binding for the sender. Until then the packet cannot be opened, so
-    /// nothing is known about what it contains.
+    /// nothing is known about what it contains. Or, for a recovery request that
+    /// has been opened, the particular binding it cites.
     SenderKey,
     /// The invitation to a plan this node has not heard of.
     Plan,
