@@ -207,7 +207,11 @@ A quarantined message and its packet are in the encrypted store and survive rest
 It is retried after 1 second, doubling to at most an hour between tries, and at once
 when the state it waits for changes, or when another message shows its sender's key
 has appeared. A new process tries each one once. One poll tries at most 64, and looks
-up a missing sender's key once. The message stays out of the replay ledger until it
+up a missing sender's key once. A message that opens but cites a binding this node
+has not seen has its sender looked up once, at the next poll, and once more after
+each retry that holds it again, however many of the sender's messages wait. A failed
+lookup therefore waits for the next retry, and no lookup is made for a message that
+has lapsed or been discarded. The message stays out of the replay ledger until it
 takes effect, so its effects still commit once, together with its slot.
 
 Quarantine holds 1024 messages, and 64 from any one sender, because a sender can seal

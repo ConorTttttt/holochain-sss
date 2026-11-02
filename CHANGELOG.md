@@ -60,6 +60,14 @@ package version.
 - `core-identity.py` accepted a core whose identity notes were whole but whose
   later segments were missing. A core now counts as written only once every byte
   its ELF headers declare is present.
+- `SssNode` looked up a sender's bindings again on every poll while the lookups
+  failed, even after the request waiting for them had lapsed or been discarded. A
+  held message now has its sender looked up once, at the next poll, and again only
+  after a retry on the quarantine's schedule holds it again. No sender is looked up
+  for a message that has lapsed or been discarded.
+- `core-identity.py` did not check the section header table. A core declaring one
+  beyond its end, or a section beyond it, counted as whole. The table, extended
+  section numbering, and every section with contents in the file are now checked.
 
 ### Added
 
