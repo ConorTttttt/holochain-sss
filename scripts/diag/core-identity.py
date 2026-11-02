@@ -14,7 +14,9 @@ and still have the hash given by --sha256, taken before the process started.
 
 It exits 1 and says why if there is no such core, and exits 3 if the core was
 still being written when --wait ran out: a partial core proves nothing, so it is
-never treated as found. It never offers a near match.
+never treated as found. A core counts as written only once its size has stopped
+changing and every byte its ELF headers declare is in the file. It never offers a
+near match.
 """
 import argparse
 import collections
@@ -32,26 +34,71 @@ NO_CORE, INCOMPLETE_CORE = 1, 3
 PT_LOAD, PT_NOTE = 1, 4
 NT_PRPSINFO, NT_FILE = 3, 0x46494c45
 NT_GNU_BUILD_ID = 3
+EHDR_SIZE, PHDR_SIZE, SHDR_SIZE = 64, 56, 64
+# e_phnum when the true count is in the first section header.
+PN_XNUM = 0xFFFF
+LIMIT = 1 << 64
+
+
+class Malformed(ValueError):
+    """The file is cut short, or declares something it does not contain."""
+
+
+def extent(offset, size, file_size, what):
+    """Fails unless `size` bytes at `offset` lie within the file."""
+    end = offset + size
+    if end >= LIMIT:
+        raise Malformed(f"{what} ends beyond 64-bit offsets")
+    if end > file_size:
+        raise Malformed(f"{what} ends at byte {end} of {file_size}")
 
 
 class Elf:
     def __init__(self, path):
         self.file = open(path, "rb")
-        header = self.file.read(64)
-        if header[:5] != b"\x7fELF\x02" or header[5] != 1:
-            raise ValueError("not a little-endian ELF64 file")
-        self.type = struct.unpack_from("<H", header, 16)[0]
-        phoff = struct.unpack_from("<Q", header, 32)[0]
-        phentsize, phnum = struct.unpack_from("<HH", header, 54)
-        self.file.seek(phoff)
-        table = self.file.read(phentsize * phnum)
-        self.segments = [
-            struct.unpack_from("<IIQQQQQQ", table, index * phentsize) for index in range(phnum)
-        ]
+        try:
+            self.size = os.fstat(self.file.fileno()).st_size
+            header = self.read(0, EHDR_SIZE)
+            if len(header) < EHDR_SIZE:
+                raise Malformed(f"ELF header cut short at byte {len(header)}")
+            if header[:5] != b"\x7fELF\x02" or header[5] != 1:
+                raise ValueError("not a little-endian ELF64 file")
+            self.type = struct.unpack_from("<H", header, 16)[0]
+            phoff, shoff = struct.unpack_from("<QQ", header, 32)
+            phentsize, phnum = struct.unpack_from("<HH", header, 54)
+            if phnum and phentsize < PHDR_SIZE:
+                raise Malformed(f"program headers of {phentsize} bytes")
+            if phnum == PN_XNUM:
+                extent(shoff, SHDR_SIZE, self.size, "first section header")
+                phnum = struct.unpack_from("<I", self.read(shoff, SHDR_SIZE), 44)[0]
+            extent(phoff, phentsize * phnum, self.size, "program header table")
+            table = self.read(phoff, phentsize * phnum)
+            self.segments = [
+                struct.unpack_from("<IIQQQQQQ", table, index * phentsize)
+                for index in range(phnum)
+            ]
+        except BaseException:
+            self.file.close()
+            raise
 
     def read(self, offset, size):
         self.file.seek(offset)
         return self.file.read(size)
+
+    def check_complete(self):
+        """Fails unless every segment's bytes are in the file and every note is
+        whole. Memory beyond a segment's file size is not in a core, so only the
+        file size counts."""
+        for index, (kind, _, offset, _, _, filesz, memsz, _) in enumerate(self.segments):
+            extent(offset, filesz, self.size, f"segment {index}")
+            if kind == PT_LOAD and filesz > memsz:
+                raise Malformed(f"segment {index} has more file than memory")
+            if kind == PT_NOTE:
+                data = self.read(offset, filesz)
+                if len(data) < filesz:
+                    raise Malformed(f"segment {index} cut short while reading")
+                for _ in parse_notes(data, strict=True):
+                    pass
 
     def notes(self):
         for kind, _, offset, _, _, filesz, _, _ in self.segments:
@@ -65,15 +112,22 @@ class Elf:
         return None
 
 
-def parse_notes(data):
+def parse_notes(data, strict=False):
+    """Yields (name, kind, descriptor). `strict` fails on any note that does not
+    fit, and on anything left over that is not a note."""
     position = 0
     while position + 12 <= len(data):
         namesz, descsz, kind = struct.unpack_from("<III", data, position)
         position += 12
+        name_end = position + ((namesz + 3) & ~3)
+        desc_end = name_end + ((descsz + 3) & ~3)
+        if strict and desc_end > len(data):
+            raise Malformed(f"note at byte {position - 12} overruns its segment")
         name = data[position:position + namesz]
-        position += (namesz + 3) & ~3
-        yield name, kind, data[position:position + descsz]
-        position += (descsz + 3) & ~3
+        yield name, kind, data[name_end:name_end + descsz]
+        position = desc_end
+    if strict and position != len(data):
+        raise Malformed(f"{len(data) - position} bytes after the last note")
 
 
 def file_build_id(elf):
@@ -143,17 +197,39 @@ def core_sizes(directory, prefix, suffix):
     return sizes
 
 
+def structure_problem(path):
+    """Why the core at `path` is not a whole ELF file, or None if it is."""
+    try:
+        elf = Elf(path)
+    except (OSError, ValueError, struct.error) as error:
+        return str(error)
+    try:
+        elf.check_complete()
+    except (OSError, ValueError, struct.error) as error:
+        return str(error)
+    finally:
+        elf.file.close()
+    return None
+
+
 def locate(directory, binary, pid, start, wait, clock=time.monotonic, sleep=time.sleep):
     """Waits at most `wait` seconds for the cores named for this process to stop
-    growing. Returns (complete, paths): no paths means nothing appeared, and paths
-    that are not complete were still growing, or empty, at the deadline."""
+    growing and be whole. Returns (complete, paths): no paths means nothing
+    appeared, and paths that are not complete were still growing, empty, or cut
+    short at the deadline. A writer can pause, so a size that has not changed
+    since the last look proves nothing by itself."""
     prefix = "core." + binary.replace("/", "_").replace(".", "_") + "."
     suffix = f".{pid}.{start}"
     deadline = clock() + wait
     sizes = {}
     while True:
         current = core_sizes(directory, prefix, suffix)
-        if current and current == sizes and all(current.values()):
+        if (
+            current
+            and current == sizes
+            and all(current.values())
+            and not any(structure_problem(path) for path in current)
+        ):
             return True, sorted(current)
         sizes = current
         remaining = deadline - clock()
@@ -165,10 +241,21 @@ def locate(directory, binary, pid, start, wait, clock=time.monotonic, sleep=time
 def refuse_identity(path, binary, pid, sha256):
     """Why the core at `path` is not this process's, or None if it is."""
     core = Elf(path)
+    try:
+        return refuse_opened(core, path, binary, pid, sha256)
+    finally:
+        core.file.close()
+
+
+def refuse_opened(core, path, binary, pid, sha256):
     recorded = core_process_id(core)
     if recorded != pid:
         return f"{path} records pid {recorded}, not {pid}"
-    expected = file_build_id(Elf(binary))
+    executable = Elf(binary)
+    try:
+        expected = file_build_id(executable)
+    finally:
+        executable.file.close()
     if expected is None:
         if not any(mapped == binary for mapped, _, _ in mapped_files(core)):
             return f"{path} does not map {binary}"
@@ -193,10 +280,16 @@ def find(options, clock=time.monotonic, sleep=time.sleep):
     if not paths:
         return Refusal(NO_CORE, f"no core for pid {options.pid} started at {options.start}")
     if not complete:
+        problems = [(path, structure_problem(path)) for path in paths]
+        cut = [(path, problem) for path, problem in problems if problem]
+        if cut:
+            path, problem = cut[0]
+            detail = f"{path} is truncated or malformed ({problem})"
+        else:
+            detail = f"{paths[0]} not finished"
         return Refusal(
             INCOMPLETE_CORE,
-            f"incomplete core for pid {options.pid}: {paths[0]} not finished "
-            f"after {options.wait}s",
+            f"incomplete core for pid {options.pid}: {detail} after {options.wait}s",
         )
     reasons = []
     for path in paths:

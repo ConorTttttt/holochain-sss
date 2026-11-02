@@ -53,25 +53,43 @@ def file_note(path, start=0x400000):
     return struct.pack("<QQQQQ", 1, 4096, start, start + 4096, 0) + encoded
 
 
-def elf(notes):
-    """An ELF64 file with one PT_NOTE segment."""
+def elf(notes, loads=(), declared=None):
+    """An ELF64 file with one PT_NOTE segment, then a PT_LOAD for each (offset,
+    file size, memory size) in `loads`. `declared` overrides the header count."""
     data = b"".join(notes)
+    count = 1 + len(loads)
     header = bytearray(64)
     header[:6] = b"\x7fELF\x02\x01"
     struct.pack_into("<H", header, 16, 4)
     struct.pack_into("<Q", header, 32, 64)
-    struct.pack_into("<HH", header, 54, 56, 1)
-    segment = struct.pack("<IIQQQQQQ", 4, 0, 120, 0, 0, len(data), len(data), 4)
-    return bytes(header) + segment + data
+    struct.pack_into("<HH", header, 54, 56, count if declared is None else declared)
+    table = struct.pack("<IIQQQQQQ", 4, 0, 64 + 56 * count, 0, 0, len(data), len(data), 4)
+    for offset, filesz, memsz in loads:
+        table += struct.pack("<IIQQQQQQ", 1, 5, offset, 0x400000, 0, filesz, memsz, 4096)
+    return bytes(header) + table + data
+
+
+def identity_notes(pid, mapped):
+    prpsinfo = bytearray(136)
+    struct.pack_into("<I", prpsinfo, 24, pid)
+    return [note(b"CORE\0", 3, bytes(prpsinfo)), note(b"CORE\0", 0x46494c45, file_note(mapped))]
 
 
 def fake_core(pid, mapped):
-    prpsinfo = bytearray(136)
-    struct.pack_into("<I", prpsinfo, 24, pid)
-    return elf([note(b"CORE\0", 3, bytes(prpsinfo)), note(b"CORE\0", 0x46494c45, file_note(mapped))])
+    return elf(identity_notes(pid, mapped))
 
 
-class Discovery(unittest.TestCase):
+def core_with_memory(pid, mapped, filesz, memsz=None, written=None, offset=None):
+    """A core whose identity notes are followed by one memory segment of `filesz`
+    bytes in the file, of which `written` are actually there."""
+    notes = identity_notes(pid, mapped)
+    start = len(elf(notes, [(0, 0, 0)]))
+    load = (start if offset is None else offset, filesz, filesz if memsz is None else memsz)
+    written = filesz if written is None else written
+    return elf(notes, [load]) + b"\xaa" * written
+
+
+class Scene(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -99,6 +117,9 @@ class Discovery(unittest.TestCase):
             refused = core_identity.find(options, clock, clock.sleep)
         return refused, printed.getvalue().strip()
 
+
+
+class Discovery(Scene):
     def test_no_matching_core(self):
         clock = Clock()
         refused, printed = self.find(clock)
@@ -217,6 +238,96 @@ class Discovery(unittest.TestCase):
         Path(name).write_bytes(fake_core(8, self.binary))
         own = self.write()
         self.assertEqual(self.find(Clock())[1], own)
+
+
+class Completeness(Scene):
+    """Identity notes prove nothing about the rest of the file."""
+
+    def refused_as_incomplete(self, data, reason):
+        self.write(data)
+        clock = Clock()
+        refused, printed = self.find(clock)
+        self.assertEqual(printed, "", "an incomplete core must not be identified")
+        self.assertEqual(refused.code, core_identity.INCOMPLETE_CORE, refused.message)
+        self.assertIn("truncated or malformed", refused.message)
+        self.assertIn(reason, refused.message)
+        self.assertEqual(clock.now - clock.start, 10, "it may yet be finished")
+
+    def test_a_whole_core_with_memory_is_found(self):
+        path = self.write(core_with_memory(7, self.binary, 4096, memsz=8192))
+        self.assertEqual(self.find(Clock()), (None, path))
+
+    def test_a_core_cut_short_after_its_identity_notes_is_refused(self):
+        # The case reported: 364 bytes on disk, a segment declared up to byte 4,460.
+        data = core_with_memory(7, self.binary, 4096, written=0)
+        self.assertLess(len(data), 4096)
+        self.refused_as_incomplete(data, f"ends at byte {len(data) + 4096} of {len(data)}")
+
+    def test_a_core_cut_short_inside_a_memory_segment_is_refused(self):
+        self.refused_as_incomplete(
+            core_with_memory(7, self.binary, 4096, written=1000), "segment 1 ends at byte"
+        )
+
+    def test_an_oversized_segment_is_refused(self):
+        self.refused_as_incomplete(
+            core_with_memory(7, self.binary, 1 << 62, written=16), "segment 1 ends at byte"
+        )
+
+    def test_a_segment_overflowing_64_bit_offsets_is_refused(self):
+        self.refused_as_incomplete(
+            core_with_memory(7, self.binary, 16, written=16, offset=(1 << 64) - 8),
+            "beyond 64-bit offsets",
+        )
+
+    def test_a_segment_with_more_file_than_memory_is_refused(self):
+        self.refused_as_incomplete(
+            core_with_memory(7, self.binary, 4096, memsz=16), "more file than memory"
+        )
+
+    def test_an_incomplete_note_descriptor_is_refused(self):
+        notes = identity_notes(7, self.binary)
+        whole = elf(notes)
+        # The descriptor of the last note loses its final word, and the segment
+        # still claims it.
+        data = bytearray(whole[:-4])
+        filesz_at = 64 + 32
+        struct.pack_into("<Q", data, filesz_at, struct.unpack_from("<Q", data, filesz_at)[0] - 4)
+        self.refused_as_incomplete(bytes(data), "overruns its segment")
+
+    def test_bytes_after_the_last_note_are_refused(self):
+        data = bytearray(elf(identity_notes(7, self.binary) + [b"\1\0\0\0"]))
+        self.refused_as_incomplete(bytes(data), "after the last note")
+
+    def test_an_incomplete_program_header_table_is_refused(self):
+        self.refused_as_incomplete(
+            elf(identity_notes(7, self.binary), declared=40), "program header table ends"
+        )
+
+    def test_an_incomplete_elf_header_is_refused(self):
+        self.refused_as_incomplete(fake_core(7, self.binary)[:40], "ELF header cut short")
+
+    def test_a_core_that_pauses_mid_write_is_found_only_once_whole(self):
+        path = self.core_path()
+        whole = core_with_memory(7, self.binary, 4096)
+        clock = Clock(
+            [
+                (1, lambda: Path(path).write_bytes(whole[:-1000])),
+                # The writer stalls for several polls, then finishes.
+                (6, lambda: Path(path).write_bytes(whole)),
+            ]
+        )
+        self.assertEqual(self.find(clock), (None, path))
+        self.assertGreaterEqual(clock.now - clock.start, 6)
+
+    def test_an_unreadable_core_is_not_complete(self):
+        path = self.write(core_with_memory(7, self.binary, 4096))
+        os.chmod(path, 0)
+        self.addCleanup(os.chmod, path, 0o600)
+        if os.access(path, os.R_OK):
+            self.skipTest("running with permission to read anything")
+        refused, printed = self.find(Clock())
+        self.assertEqual(refused.code, core_identity.INCOMPLETE_CORE)
+        self.assertEqual(printed, "")
 
 
 if __name__ == "__main__":
