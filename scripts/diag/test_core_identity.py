@@ -89,6 +89,27 @@ def core_with_memory(pid, mapped, filesz, memsz=None, written=None, offset=None)
     return elf(notes, [load]) + b"\xaa" * written
 
 
+SHDR = "<IIQQQQIIQQ"
+SHT_PROGBITS, SHT_NOBITS = 1, 8
+
+
+def section(kind=0, offset=0, size=0, link=0, info=0):
+    return struct.pack(SHDR, 0, kind, 0, 0, offset, size, link, info, 0, 0)
+
+
+def with_sections(data, sections, shoff=None, shentsize=64, shnum=None, shstrndx=0, phnum=None):
+    """`data` with a section header table of `sections` appended, its header
+    declaring the table at `shoff` (default: where it was put) with `shnum`
+    entries (default: as many as there are)."""
+    data = bytearray(data)
+    struct.pack_into("<Q", data, 40, len(data) if shoff is None else shoff)
+    count = len(sections) if shnum is None else shnum
+    struct.pack_into("<HHH", data, 58, shentsize, count, shstrndx)
+    if phnum is not None:
+        struct.pack_into("<H", data, 56, phnum)
+    return bytes(data) + b"".join(sections)
+
+
 class Scene(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -116,6 +137,16 @@ class Scene(unittest.TestCase):
         with contextlib.redirect_stdout(printed):
             refused = core_identity.find(options, clock, clock.sleep)
         return refused, printed.getvalue().strip()
+
+    def refused_as_incomplete(self, data, reason):
+        self.write(data)
+        clock = Clock()
+        refused, printed = self.find(clock)
+        self.assertEqual(printed, "", "an incomplete core must not be identified")
+        self.assertEqual(refused.code, core_identity.INCOMPLETE_CORE, refused.message)
+        self.assertIn("truncated or malformed", refused.message)
+        self.assertIn(reason, refused.message)
+        self.assertEqual(clock.now - clock.start, 10, "it may yet be finished")
 
 
 
@@ -243,16 +274,6 @@ class Discovery(Scene):
 class Completeness(Scene):
     """Identity notes prove nothing about the rest of the file."""
 
-    def refused_as_incomplete(self, data, reason):
-        self.write(data)
-        clock = Clock()
-        refused, printed = self.find(clock)
-        self.assertEqual(printed, "", "an incomplete core must not be identified")
-        self.assertEqual(refused.code, core_identity.INCOMPLETE_CORE, refused.message)
-        self.assertIn("truncated or malformed", refused.message)
-        self.assertIn(reason, refused.message)
-        self.assertEqual(clock.now - clock.start, 10, "it may yet be finished")
-
     def test_a_whole_core_with_memory_is_found(self):
         path = self.write(core_with_memory(7, self.binary, 4096, memsz=8192))
         self.assertEqual(self.find(Clock()), (None, path))
@@ -328,6 +349,100 @@ class Completeness(Scene):
         refused, printed = self.find(Clock())
         self.assertEqual(refused.code, core_identity.INCOMPLETE_CORE)
         self.assertEqual(printed, "")
+
+
+class SectionHeaders(Scene):
+    """A core is whole only if its section header table, and every section it says
+    is in the file, are there too."""
+
+    def test_codex_case_a_table_declared_beyond_the_file_is_refused(self):
+        # As reported: 356 bytes on disk, two 64-byte headers declared at byte 4,096,
+        # so up to byte 4,224. Not even the first is there. The file is refused
+        # before anything in it is read as identity.
+        data = with_sections(fake_core(7, "/" + "c" * 15), [], shoff=4096, shnum=2)
+        self.assertEqual(len(data), 356)
+        self.refused_as_incomplete(data, "first section header ends at byte 4160 of 356")
+
+    def test_a_table_whose_first_header_alone_is_present_is_refused(self):
+        core = fake_core(7, self.binary)
+        data = with_sections(core, [section()], shnum=2)
+        self.refused_as_incomplete(data, f"section header table ends at byte {len(core) + 128}")
+
+    def test_section_headers_declared_without_a_table_are_refused(self):
+        data = with_sections(fake_core(7, self.binary), [], shoff=0, shnum=2)
+        self.refused_as_incomplete(data, "2 section headers declared at offset 0")
+
+    def test_a_deferred_program_header_count_without_a_table_is_refused(self):
+        data = with_sections(fake_core(7, self.binary), [], shoff=0, shnum=0, phnum=0xFFFF)
+        self.refused_as_incomplete(data, "no section header")
+
+    def test_a_truncated_table_is_refused(self):
+        whole = with_sections(fake_core(7, self.binary), [section(), section(SHT_PROGBITS, 64, 8)])
+        self.refused_as_incomplete(whole[:-10], "section header table ends at byte")
+
+    def test_undersized_section_headers_are_refused(self):
+        data = with_sections(fake_core(7, self.binary), [section()], shentsize=32)
+        self.refused_as_incomplete(data, "section headers of 32 bytes")
+
+    def test_a_truncated_file_backed_section_is_refused(self):
+        core = fake_core(7, self.binary)
+        data = with_sections(core, [section(), section(SHT_PROGBITS, len(core) - 8, 4096)])
+        self.refused_as_incomplete(data, "section 1 ends at byte")
+
+    def test_a_section_overflowing_64_bit_offsets_is_refused(self):
+        data = with_sections(
+            fake_core(7, self.binary), [section(), section(SHT_PROGBITS, (1 << 64) - 8, 16)]
+        )
+        self.refused_as_incomplete(data, "section 1 ends beyond 64-bit offsets")
+
+    def test_a_section_count_overflowing_64_bit_offsets_is_refused(self):
+        data = with_sections(fake_core(7, self.binary), [section(size=1 << 60)], shnum=0)
+        self.refused_as_incomplete(data, "section header table ends beyond 64-bit offsets")
+
+    def test_an_out_of_range_name_table_index_is_refused(self):
+        data = with_sections(fake_core(7, self.binary), [section(), section()], shstrndx=2)
+        self.refused_as_incomplete(data, "section name table 2 of 2 sections")
+
+    def test_a_whole_table_is_found(self):
+        core = fake_core(7, self.binary)
+        path = self.write(with_sections(core, [section(), section(SHT_PROGBITS, 64, len(core) - 64)]))
+        self.assertEqual(self.find(Clock()), (None, path))
+
+    def test_a_section_with_no_file_contents_needs_none(self):
+        path = self.write(
+            with_sections(fake_core(7, self.binary), [section(), section(SHT_NOBITS, 1 << 40, 1 << 40)])
+        )
+        self.assertEqual(self.find(Clock()), (None, path))
+
+    def test_a_core_without_a_section_table_is_found(self):
+        data = fake_core(7, self.binary)
+        self.assertEqual(struct.unpack_from("<QHHH", data, 40), (0, 0, 0, 0))
+        path = self.write(data)
+        self.assertEqual(self.find(Clock()), (None, path))
+
+    def test_extended_numbering_is_followed(self):
+        # The section count, the name table index and the program header count
+        # are all in the first header, as the kernel writes them for many segments.
+        sections = [section(size=3, link=2, info=1), section(), section(SHT_PROGBITS, 64, 8)]
+        data = with_sections(
+            fake_core(7, self.binary), sections, shnum=0, shstrndx=0xFFFF, phnum=0xFFFF
+        )
+        path = self.write(data)
+        self.assertEqual(self.find(Clock()), (None, path))
+
+    def test_extended_numbering_declaring_more_sections_than_present_is_refused(self):
+        sections = [section(size=5), section(), section()]
+        data = with_sections(fake_core(7, self.binary), sections, shnum=0)
+        self.refused_as_incomplete(data, "section header table ends at byte")
+
+    def test_extended_numbering_declaring_no_sections_is_refused(self):
+        data = with_sections(fake_core(7, self.binary), [section()], shnum=0)
+        self.refused_as_incomplete(data, "no sections")
+
+    def test_an_extended_name_table_index_out_of_range_is_refused(self):
+        sections = [section(link=9), section()]
+        data = with_sections(fake_core(7, self.binary), sections, shstrndx=0xFFFF)
+        self.refused_as_incomplete(data, "section name table 9 of 2 sections")
 
 
 if __name__ == "__main__":

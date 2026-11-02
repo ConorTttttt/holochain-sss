@@ -34,9 +34,13 @@ NO_CORE, INCOMPLETE_CORE = 1, 3
 PT_LOAD, PT_NOTE = 1, 4
 NT_PRPSINFO, NT_FILE = 3, 0x46494c45
 NT_GNU_BUILD_ID = 3
+SHT_NULL, SHT_NOBITS = 0, 8
 EHDR_SIZE, PHDR_SIZE, SHDR_SIZE = 64, 56, 64
-# e_phnum when the true count is in the first section header.
-PN_XNUM = 0xFFFF
+SHDR = "<IIQQQQIIQQ"
+SH_TYPE, SH_OFFSET, SH_SIZE, SH_LINK, SH_INFO = 1, 4, 5, 6, 7
+# e_phnum and e_shstrndx when the true value is in the first section header.
+# e_shnum is 0 then, unless the table is absent.
+PN_XNUM = SHN_XINDEX = 0xFFFF
 LIMIT = 1 << 64
 
 
@@ -65,12 +69,16 @@ class Elf:
                 raise ValueError("not a little-endian ELF64 file")
             self.type = struct.unpack_from("<H", header, 16)[0]
             phoff, shoff = struct.unpack_from("<QQ", header, 32)
-            phentsize, phnum = struct.unpack_from("<HH", header, 54)
+            phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from(
+                "<HHHHH", header, 54
+            )
             if phnum and phentsize < PHDR_SIZE:
                 raise Malformed(f"program headers of {phentsize} bytes")
+            self.sections = self.read_sections(shoff, shentsize, shnum, shstrndx)
             if phnum == PN_XNUM:
-                extent(shoff, SHDR_SIZE, self.size, "first section header")
-                phnum = struct.unpack_from("<I", self.read(shoff, SHDR_SIZE), 44)[0]
+                if not self.sections:
+                    raise Malformed("program header count deferred to no section header")
+                phnum = self.sections[0][SH_INFO]
             extent(phoff, phentsize * phnum, self.size, "program header table")
             table = self.read(phoff, phentsize * phnum)
             self.segments = [
@@ -85,10 +93,38 @@ class Elf:
         self.file.seek(offset)
         return self.file.read(size)
 
+    def read_sections(self, shoff, shentsize, shnum, shstrndx):
+        """The section header table, which must lie within the file. A core
+        usually has none, or only the first header, to hold counts too large for
+        the ELF header."""
+        if shoff == 0:
+            if shnum:
+                raise Malformed(f"{shnum} section headers declared at offset 0")
+            return []
+        if shentsize < SHDR_SIZE:
+            raise Malformed(f"section headers of {shentsize} bytes")
+        extent(shoff, SHDR_SIZE, self.size, "first section header")
+        first = struct.unpack_from(SHDR, self.read(shoff, SHDR_SIZE))
+        count = shnum or first[SH_SIZE]
+        if count == 0:
+            raise Malformed("section header table declared with no sections")
+        extent(shoff, shentsize * count, self.size, "section header table")
+        table = self.read(shoff, shentsize * count)
+        if len(table) < shentsize * count:
+            raise Malformed("section header table cut short while reading")
+        if shstrndx == SHN_XINDEX:
+            shstrndx = first[SH_LINK]
+        if shstrndx >= count:
+            raise Malformed(f"section name table {shstrndx} of {count} sections")
+        return [struct.unpack_from(SHDR, table, index * shentsize) for index in range(count)]
+
     def check_complete(self):
-        """Fails unless every segment's bytes are in the file and every note is
-        whole. Memory beyond a segment's file size is not in a core, so only the
-        file size counts."""
+        """Fails unless every segment's and every section's bytes are in the file
+        and every note is whole. Memory beyond a segment's file size is not in a
+        core, so only the file size counts, and a section of no bits has none."""
+        for index, header in enumerate(self.sections):
+            if header[SH_TYPE] not in (SHT_NULL, SHT_NOBITS):
+                extent(header[SH_OFFSET], header[SH_SIZE], self.size, f"section {index}")
         for index, (kind, _, offset, _, _, filesz, memsz, _) in enumerate(self.segments):
             extent(offset, filesz, self.size, f"segment {index}")
             if kind == PT_LOAD and filesz > memsz:
