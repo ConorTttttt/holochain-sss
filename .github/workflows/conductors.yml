@@ -1,0 +1,90 @@
+# Manually verify a reviewed candidate from the default branch, without switching branches.
+name: Conductors
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Full 40-character commit SHA of the candidate
+        required: true
+        type: string
+      runner:
+        description: Runner label
+        default: ubuntu-24.04
+        type: string
+      repeats:
+        description: Conductor suite repetitions (1–10)
+        default: "3"
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  conductors:
+    name: Full workspace lint and real conductors
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 350
+    steps:
+      - name: Validate candidate inputs
+        env:
+          EXPECTED_SHA: ${{ inputs.commit_sha }}
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Full 40-character lowercase commit SHA required" >&2; exit 1; }
+          [[ "$REPEATS" =~ ^([1-9]|10)$ ]] || { echo "repeats must be 1..10" >&2; exit 1; }
+      - name: Free disk space on hosted runners
+        if: ${{ !contains(inputs.runner, 'self-hosted') }}
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          tool-cache: true
+      - name: Checkout requested release candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit_sha }}
+          persist-credentials: false
+      - name: Verify checkout and capture provenance
+        env:
+          EXPECTED_SHA: ${{ inputs.commit_sha }}
+          RUNNER_LABEL: ${{ inputs.runner }}
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain)"
+          mkdir -p conductor-results
+          {
+            printf 'candidate_sha=%s\n' "$EXPECTED_SHA"
+            printf 'checkout_sha=%s\n' "$(git rev-parse HEAD)"
+            printf 'runner=%s\nrepeats=%s\n' "$RUNNER_LABEL" "$REPEATS"
+            printf 'workflow_ref=%s\nworkflow_sha=%s\n' "$GITHUB_REF" "$GITHUB_SHA"
+            printf 'run_id=%s\nrun_attempt=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            date -u '+verified_at_utc=%Y-%m-%dT%H:%M:%SZ'
+          } | tee conductor-results/provenance.txt
+          printf 'Candidate SHA: %s\n' "$EXPECTED_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: holochain-ci
+      - name: Whole workspace Clippy
+        run: nix develop --command cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Conductor suite repeated
+        env:
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          for run in $(seq 1 "$REPEATS"); do
+            SSS_RESULTS_DIR="$PWD/conductor-results/run-$run" \
+              nix develop --command scripts/test-conductors-isolated.sh
+          done
+      - name: Demo with two and three guardians offline
+        run: nix develop --command scripts/demo.sh --check
+      - name: Save results (also on failure)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conductor-results
+          path: conductor-results/
+          if-no-files-found: warn
