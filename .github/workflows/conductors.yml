@@ -81,6 +81,11 @@ jobs:
           done
       - name: Demo with two and three guardians offline
         run: nix develop --command scripts/demo.sh --check
+      - name: Build bundles and record SHA256 checksums
+        run: |
+          nix develop --command scripts/build-happ.sh | tee conductor-results/build-happ.log
+          sha256sum dnas/sss/workdir/sss.dna workdir/holochain-sss.happ \
+            | tee conductor-results/SHA256SUMS
       - name: Save results (also on failure)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
