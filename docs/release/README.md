@@ -95,7 +95,7 @@ GitHub compare says **27 ahead / 0 behind**, **54 net files** in the branch diff
 ## Verification and risk evidence
 
 - [RC2-BASELINE-VERIFICATION.md](RC2-BASELINE-VERIFICATION.md): exact-SHA fast CI run, checked step-by-step; full gate still missing heavy suite and file SHA256 sums.
-- [RC2-RISK-REGISTER.md](RC2-RISK-REGISTER.md): 16 known risks/findings, GitHub issues, public-release and production blockers. No new risk acceptance signed.
+- [RC2-RISK-REGISTER.md](RC2-RISK-REGISTER.md): 21 known risks/findings, GitHub issues, public-release and production blockers. No new risk acceptance signed.
 - [RC2-MANUAL-VERIFICATION.md](RC2-MANUAL-VERIFICATION.md): SHA-pinned fallback procedure, not yet executed.
 - [Proposed Conductors workflow](../../.github/workflows/conductors.yml): explicit full-SHA checkout with provenance and archived run artifacts; requires review and a merge onto `main` before GitHub dispatch can be used.
 
