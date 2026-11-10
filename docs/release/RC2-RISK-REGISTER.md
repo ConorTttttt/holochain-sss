@@ -25,6 +25,12 @@
 | R15 | [#4](https://github.com/ConorTttttt/holochain-sss/issues/4) | Full SHA-pinned verification evidence incomplete | P1 | Undetected conductor regression, missing bundle checksums | Fast CI run passed exact SHA | Collect conductor, whole-workspace Clippy, demos, hashes |
 | R16 | [#3](https://github.com/ConorTttttt/holochain-sss/issues/3) | Candidate branch is mutable | P2 | Later unreviewed commit may be mistaken for frozen candidate | Procedural freeze to immutable full SHA | Recheck branch head and gate all changes |
 
+| R17 | [#38](https://github.com/ConorTttttt/holochain-sss/issues/38) | Non-atomic share epoch rotation | P1 | Recovery loss if owner crashes mid-rotation | Old share deleted before new epoch fully activated | Two-phase activation and crash regression tests |
+| R18 | [#39](https://github.com/ConorTttttt/holochain-sss/issues/39) | Changed-roster and threshold transition untested | P1 | Security/recoverability behavior unknown on key lifecycle transitions | Same-roster path tested; variants not tested separately | Test roster and threshold updates end to end |
+| R19 | [#40](https://github.com/ConorTttttt/holochain-sss/issues/40) | No multi-host or long-duration validation | P2 | Unproven reliability outside a single machine | Scope documented | Cross-host soak and partition tests |
+| R20 | [#41](https://github.com/ConorTttttt/holochain-sss/issues/41) | No formal private vulnerability disclosure channel | P1 | Slow/misdirected vulnerability response | README/SECURITY warn of experimental status | Implement private vulnerability reporting |
+| R21 | [#42](https://github.com/ConorTttttt/holochain-sss/issues/42) | Repository visibility and prerelease policy undecided | P2 | Accidental public release against checklist | Private repo; explicit no-public-release note | Owner release scope decision before publishing |
+
 ## Explicitly unresolved questions and acceptance register
 
 | Risk | Likelihood assessment | Impact | Risk-owner proposal | Accepted by | Acceptance date | Decision |
@@ -45,6 +51,12 @@
 | R14 | Unknown / do not extrapolate from limited test counts | Independent change review still outstanding | @ConorTttttt | **Unassigned** | — | **Open — no acceptance** |
 | R15 | Unknown / do not extrapolate from limited test counts | Full SHA-pinned verification evidence incomplete | @ConorTttttt | **Unassigned** | — | **Open — no acceptance** |
 | R16 | Unknown / do not extrapolate from limited test counts | Candidate branch is mutable | @ConorTttttt | **Unassigned** | — | **Open — no acceptance** |
+
+| R17 | Unknown / do not infer from limited tests | Non-atomic share epoch rotation | @ConorTttttt | **Unassigned** | — | **Open — no acceptance** |
+| R18 | Unknown / do not infer from limited tests | Changed-roster and threshold transition untested | @ConorTttttt | **Unassigned** | — | **Open — no acceptance** |
+| R19 | Unknown / do not infer from limited tests | No multi-host or long-duration validation | @ConorTttttt | **Unassigned** | — | **Open — no acceptance** |
+| R20 | Unknown / do not infer from limited tests | No formal private vulnerability disclosure channel | @ConorTttttt | **Unassigned** | — | **Open — no acceptance** |
+| R21 | Unknown / do not infer from limited tests | Repository visibility and prerelease policy undecided | @ConorTttttt | **Unassigned** | — | **Open — no acceptance** |
 
 ### Evidence boundaries
 
